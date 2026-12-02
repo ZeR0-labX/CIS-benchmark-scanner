@@ -1,0 +1,34 @@
+[
+  {
+    "id": "docker-host-01",
+    "host_id": "host-01",
+    "label": "Docker 与 Ubuntu 主机 01",
+    "mode": "ssh",
+    "host": "192.0.2.25",
+    "port": 22,
+    "username": "cis-scan",
+    "host_key": "ssh-ed25519 REPLACE_WITH_VERIFIED_PUBLIC_HOST_KEY",
+    "key_ref": "docker-host-01.key",
+    "architecture": "x86_64",
+    "swarm_id": "swarm-01",
+    "products": {
+      "docker": {"version": "28.0.0", "roles": ["linux", "swarm_enabled"]},
+      "ubuntu": {"version": "22.04.5", "roles": ["server"]}
+    }
+  },
+  {
+    "id": "k8s-cp-01",
+    "label": "Kubernetes 控制平面 01",
+    "mode": "ssh",
+    "host": "192.0.2.26",
+    "port": 22,
+    "username": "cis-scan",
+    "host_key": "ssh-ed25519 REPLACE_WITH_VERIFIED_PUBLIC_HOST_KEY",
+    "key_ref": "k8s-cp-01.key",
+    "architecture": "x86_64",
+    "cluster_id": "cluster-01",
+    "products": {
+      "kubernetes": {"version": "1.33.0", "roles": ["control_plane"]}
+    }
+  }
+]

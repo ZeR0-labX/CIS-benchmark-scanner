@@ -1,0 +1,24 @@
+{
+  "asset_id": "docker-host-01",
+  "operations": [
+    "linux.stat_metadata",
+    "linux.audit_path_watch",
+    "linux.mountinfo",
+    "debian.installed_packages",
+    "linux.systemd_unit_state"
+  ],
+  "paths": {
+    "docker.daemon_binary": ["/usr/bin/dockerd"],
+    "docker.config_directory": ["/etc/docker"],
+    "docker.service_fragment": ["/usr/lib/systemd/system/docker.service"],
+    "docker.socket_fragment": ["/usr/lib/systemd/system/docker.socket"],
+    "docker.unix_socket": ["/run/docker.sock"],
+    "docker.containerd_socket": ["/run/containerd/containerd.sock"],
+    "docker.daemon_config": ["/etc/docker/daemon.json"],
+    "docker.containerd_config": ["/etc/containerd/config.toml"]
+  },
+  "path_aliases": {},
+  "components": {},
+  "sshd_contexts_complete": false,
+  "sshd_contexts": []
+}

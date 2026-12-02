@@ -1,0 +1,2 @@
+"""CIS configuration assessment platform."""
+

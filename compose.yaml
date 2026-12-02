@@ -1,0 +1,83 @@
+# Share the image and container restrictions across the setup, web, and worker services.
+x-scanner: &scanner
+  image: cis-scanner:1.1
+  build:
+    context: .
+# Expose schema setup as an explicit one-off service.
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:mode=1777,size=64m
+
+# Keep runtime settings consistent across the three application services.
+x-app-env: &app-env
+  CIS_DATABASE_URL: postgresql://cis:${CIS_DB_PASSWORD:?set CIS_DB_PASSWORD}@db:5432/cis
+  CIS_SECRET_KEY: ${CIS_SECRET_KEY:?set CIS_SECRET_KEY}
+  CIS_DEMO: ${CIS_DEMO:-0}
+  CIS_SECURE_COOKIE: ${CIS_SECURE_COOKIE:-0}
+  CIS_INVENTORY: /etc/cis/assets.json
+  CIS_SEVERITY_FILE: /etc/cis/severity.json
+  CIS_REQUIRE_AV: ${CIS_REQUIRE_AV:-0}
+  CIS_CLAMAV: ${CIS_CLAMAV:-}
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cis
+      POSTGRES_USER: cis
+      POSTGRES_PASSWORD: ${CIS_DB_PASSWORD:?set CIS_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "cis", "-d", "cis"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+  init:
+    <<: *scanner
+    profiles: [setup]
+    environment:
+      <<: *app-env
+      CIS_BOOTSTRAP_USER: ${CIS_BOOTSTRAP_USER:-admin}
+      CIS_BOOTSTRAP_PASSWORD: ${CIS_BOOTSTRAP_PASSWORD:-}
+    command: ["python", "-m", "scanner", "init"]
+  web:
+    <<: *scanner
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: *app-env
+    ports:
+      - "127.0.0.1:${CIS_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/assets.json:/etc/cis/assets.json:ro
+      - ./deploy/severity.json:/etc/cis/severity.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+# Give the worker read-only access to the SSH credentials required for target collection.
+  worker:
+    <<: *scanner
+    restart: unless-stopped
+    stop_grace_period: 45s
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      CIS_CREDENTIALS: /run/cis-credentials
+      CIS_CONCURRENCY: ${CIS_CONCURRENCY:-4}
+    command: ["python", "-m", "scanner", "worker"]
+    volumes:
+      - ./deploy/assets.json:/etc/cis/assets.json:ro
+      - ./deploy/credentials:/run/cis-credentials:ro
+
+volumes:
+  postgres-data:

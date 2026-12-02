@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#13282c">
+  <title>CIS 基线工作台</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <!-- Navigation and account actions are shown after authentication. -->
+  <aside class="rail">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">C</span><div><strong>CIS</strong><span>基线工作台</span></div></div>
+    <nav id="navigation" hidden aria-label="主菜单">
+      <button data-page="home">扫描概览</button>
+      <button data-page="packs">规则管理</button>
+      <button data-page="launch">创建扫描</button>
+      <button data-page="results">扫描结果</button>
+    </nav>
+    <div id="account" class="account" hidden><span id="username"></span><button id="logout" class="text-button">退出登录</button></div>
+  </aside>
+  <main>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <section id="login" class="login">
+      <h1>登录基线工作台</h1>
+      <form id="login-form">
+        <label>账号<input name="username" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="primary" type="submit">登录</button>
+      </form>
+    </section>
+    <section id="home" class="screen" hidden>
+      <header class="page-heading"><div><h1>扫描概览</h1><p>查看资产、已启用的规则包和近期扫描。</p></div><button class="primary" data-go="launch">创建扫描</button></header>
+      <div id="home-metrics" class="metrics"></div>
+      <section class="panel"><h2>近期扫描</h2><div id="recent"></div></section>
+    </section>
+    <section id="packs" class="screen" hidden>
+      <header class="page-heading"><div><h1>规则管理</h1><p>按 Benchmark 版本和 Profile 管理只读检查。</p></div>
+        <button id="pack-upload-label" class="primary">导入 ZIP</button><input id="pack-upload" type="file" accept=".zip" hidden>
+      </header>
+      <div id="pack-list" class="pack-list"></div>
+      <section class="panel">
+        <h2>跨版本规则映射</h2>
+        <form id="mapping-form" class="grid-form">
+          <label>来源包摘要<input name="src_pack" maxlength="64" required></label>
+          <label>来源规则 ID<input name="src_rule" maxlength="160" required></label>
+          <label>目标包摘要<input name="dst_pack" maxlength="64" required></label>
+          <label>目标规则 ID<input name="dst_rule" maxlength="160" required></label>
+          <label class="wide">等价依据<input name="reason" maxlength="1500" required></label>
+          <div class="wide"><button type="submit">保存映射草稿</button></div>
+        </form>
+        <div id="mappings"></div>
+      </section>
+    </section>
+    <section id="launch" class="screen" hidden>
+      <header class="page-heading"><div><h1>创建扫描</h1><p>选择已登记的资产与启用的规则版本。</p></div></header>
+      <form id="scan-form">
+        <div class="setup-grid">
+          <fieldset class="panel"><legend>资产</legend><div id="asset-options"></div></fieldset>
+          <fieldset class="panel"><legend>规则包与 Profile</legend><div id="profile-options"></div></fieldset>
+        </div>
+        <div class="toolbar"><button type="submit">预检</button><button id="start-scan" class="primary" type="button" disabled>启动扫描</button></div>
+      </form>
+      <section id="preflight" class="panel" hidden><h2>预检结果</h2><div id="preflight-output"></div></section>
+    </section>
+  <!-- The results screen combines coverage, findings, and review actions for a single scan. -->
+    <section id="results" class="screen" hidden>
+      <header class="page-heading"><div><h1>扫描结果</h1><p id="run-summary"></p></div>
+        <div class="toolbar"><button id="cancel-run" class="danger" hidden>取消扫描</button><button id="refresh-results">刷新</button></div>
+      </header>
+      <div class="run-select"><label>扫描记录<select id="run-select"></select></label></div>
+      <div id="severities" class="metrics"></div>
+      <details id="coverage-box" class="panel" hidden><summary>覆盖与目标状态</summary><div id="coverage"></div></details>
+      <section id="findings" class="panel">
+        <div class="toolbar spread">
+          <h2>检查明细</h2>
+          <div class="toolbar" id="review-actions">
+            <button id="batch-review">批量确认</button><button id="export-review">导出 XLSX</button>
+            <button id="choose-import-review">导入 XLSX</button><input id="import-review" type="file" accept=".xlsx" hidden>
+            <button id="inherit-review">继承历史复核</button>
+          </div>
+        </div>
+        <div class="toolbar filters">
+          <label>严重度<select id="severity-filter"></select></label>
+          <label>扫描判定<select id="verdict-filter"></select></label>
+          <label>人工结论<select id="review-filter"></select></label>
+          <button id="select-filter">选择筛选结果</button>
+          <span id="selection-caption"></span>
+        </div>
+        <div class="table-wrap">
+          <table><thead><tr><th><input id="select-page" type="checkbox" aria-label="选择本页可复核项目"></th><th>资产</th><th>检查项</th><th>严重度</th><th>判定</th><th>人工结论</th></tr></thead>
+          <tbody id="result-rows"></tbody></table>
+        </div>
+        <div class="toolbar pagination"><button id="first-page">首页</button><button id="next-page">下一页</button></div>
+      </section>
+    </section>
+  </main>
+  <!-- Reuse the dialog for evidence, editable review forms, and confirmation previews. -->
+  <dialog id="modal">
+    <header class="toolbar spread"><h2 id="modal-title"></h2><button id="close-modal" aria-label="关闭">关闭</button></header>
+    <div id="modal-body"></div>
+  </dialog>
+</body>
+</html>
+

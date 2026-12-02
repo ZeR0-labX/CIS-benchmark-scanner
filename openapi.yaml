@@ -1,0 +1,312 @@
+openapi: 3.0.3
+info:
+  title: CIS 基线扫描 API
+  version: "1.1"
+servers:
+  - url: /api/v1
+security:
+  - session: []
+paths:
+  /login:
+    post:
+      security: []
+      summary: 登录并返回会话及 CSRF 令牌
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string}
+                password: {type: string, format: password}
+      responses:
+        "200": {description: 返回 user、roles 和 csrf，并设置会话 Cookie}
+        "401": {description: 凭证无效}
+  /assets:
+    get:
+      summary: 查询部署端登记的资产
+      responses:
+        "200": {description: 资产列表}
+  /rule-packs:
+    get:
+      summary: 查询规则包版本和 Profile
+      responses:
+        "200": {description: 规则包清单}
+  /rule-packs/import:
+    post:
+      summary: 导入 ZIP 草稿
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        $ref: "#/components/requestBodies/FileUpload"
+      responses:
+        "201": {description: 返回包摘要和当前状态}
+        "422": {description: 包校验失败}
+  /rule-packs/{digest}/publish:
+    parameters:
+      - name: digest
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      summary: 由独立审批人启用规则包
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      responses:
+        "200": {description: 返回审批后状态}
+  /scans/preflight:
+    post:
+      summary: 预检资产与规则包兼容性
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        $ref: "#/components/requestBodies/ScanPlan"
+      responses:
+        "200": {description: 返回兼容矩阵、目标数量和检查数量}
+  /scans:
+    get:
+      summary: 查询近期扫描
+      responses:
+        "200": {description: 扫描列表}
+    post:
+      summary: 冻结任务范围并入队
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, maxLength: 100}
+      requestBody:
+        $ref: "#/components/requestBodies/ScanPlan"
+      responses:
+        "202": {description: 返回 scan_id}
+        "409": {description: 幂等键被其他请求复用}
+  /scans/{run}:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    get:
+      summary: 查询任务状态及检查覆盖
+      responses:
+        "200": {description: 任务状态、覆盖、严重度汇总和目标进度}
+        "404": {description: 扫描不存在}
+  /scans/{run}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    post:
+      summary: 取消扫描并冻结已提交结果
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      responses:
+        "200": {description: 返回当前状态}
+  /scans/{run}/results:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    get:
+      summary: 按严重度和复核状态分页查询
+      parameters:
+        - name: severity
+          in: query
+          schema: {type: string, enum: [critical, high, medium, low, info, unrated]}
+        - name: verdict
+          in: query
+          schema: {type: string}
+        - name: review_state
+          in: query
+          schema: {type: string}
+        - name: cursor
+          in: query
+          schema: {type: string}
+      responses:
+        "200": {description: 返回 rows 和 next_cursor，每页最多 100 项}
+  /results/{result}:
+    parameters:
+      - $ref: "#/components/parameters/Result"
+    get:
+      summary: 查询证据、条款来源和复核历史
+      responses:
+        "200": {description: 返回 result、rule、source、history}
+  /results/{result}/review:
+    parameters:
+      - $ref: "#/components/parameters/Result"
+    post:
+      summary: 单条复核
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/Review"
+                - type: object
+                  required: [expected]
+                  properties:
+                    expected: {type: array, items: {}, minItems: 2, maxItems: 2, description: 使用结果返回的 stamp}
+      responses:
+        "200": {description: 返回复核事件 ID}
+        "409": {description: 复核版本冲突}
+  /scans/{run}/review-batches/preview:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    post:
+      summary: 固定批量复核输入并预览
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/Review"
+                - type: object
+                  required: [entries]
+                  properties:
+                    entries:
+                      type: array
+                      maxItems: 1000
+                      items:
+                        type: object
+                        required: [id, expected]
+                        properties:
+                          id: {type: string}
+                          expected: {type: array, items: {}, minItems: 2, maxItems: 2, description: 使用结果返回的 stamp}
+      responses:
+        "200": {description: 返回 preview 及 counts}
+  /scans/{run}/review-exports:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    post:
+      summary: 导出供离线复核的 XLSX
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                results:
+                  type: array
+                  items: {type: string}
+                  description: 省略时导出本次全部可复核行
+      responses:
+        "200": {description: 下载复核工作簿}
+  /scans/{run}/review-imports:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    post:
+      summary: 预览 XLSX 回填
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        $ref: "#/components/requestBodies/FileUpload"
+      responses:
+        "200": {description: 返回 preview 及 counts}
+  /scans/{run}/inheritance:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+    post:
+      summary: 预览从指定扫描继承人工复核
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_scan_id]
+              properties:
+                source_scan_id: {type: string}
+      responses:
+        "200": {description: 返回 preview 及 counts}
+  /scans/{run}/{operation}/{preview}/commit:
+    parameters:
+      - $ref: "#/components/parameters/Run"
+      - name: operation
+        in: path
+        required: true
+        schema: {type: string, enum: [review-batches, review-imports, inheritance]}
+      - name: preview
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      summary: 提交预览并生成逐行回执
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      responses:
+        "200": {description: 返回 counts 和 rows，重复提交返回原回执}
+        "409": {description: 预览已过期}
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: session
+  parameters:
+    CSRF:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      schema: {type: string}
+    Run:
+      name: run
+      in: path
+      required: true
+      schema: {type: string}
+    Result:
+      name: result
+      in: path
+      required: true
+      schema: {type: string}
+  requestBodies:
+    FileUpload:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required: [file]
+            properties:
+              file: {type: string, format: binary}
+    ScanPlan:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [targets, packs]
+            properties:
+              targets:
+                type: array
+                minItems: 1
+                maxItems: 100
+                items: {type: string}
+              packs:
+                type: array
+                minItems: 1
+                maxItems: 8
+                items:
+                  type: object
+                  required: [digest, profiles]
+                  properties:
+                    digest: {type: string}
+                    profiles:
+                      type: array
+                      minItems: 1
+                      items: {type: string}
+  schemas:
+    Review:
+      type: object
+      required: [decision, reason]
+      properties:
+        decision:
+          type: string
+          enum: [confirmed, false_positive, risk_request, manual_pass, manual_fail, manual_na, clear]
+        reason: {type: string, maxLength: 1500}
+        valid_until: {type: string, format: date, nullable: true}

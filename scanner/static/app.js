@@ -1,0 +1,556 @@
+"use strict";
+
+const byId = id => document.getElementById(id);
+// Keep the active session, scan filters, and cross-page result selection in one UI state object.
+const view = { csrf: "", user: null, roles: [], page: "home", run: null, rows: [], marked: new Map(),
+  cursor: null, nextCursor: null, preflight: null, records: [] };
+
+const labels = {
+  queued:"排队", running:"执行中", canceling:"取消中", completed:"完成", partial:"部分完成", failed:"失败", canceled:"已取消", done:"完成",
+  active:"已启用", draft:"草稿", disabled:"已停用", pass:"符合", fail:"不符合", not_applicable:"不适用",
+  not_evaluated:"未评估", manual:"需人工核验", collection_error:"采集异常", not_executed:"未执行",
+  critical:"严重", high:"高", medium:"中", low:"低", info:"信息", unrated:"未分级",
+  confirmed:"已确认问题", false_positive:"误报", risk_request:"风险接受待审批", risk_accepted:"风险接受",
+  risk_rejected:"风险接受驳回", risk_expired:"风险接受已到期", risk_inactive:"来源风险接受失效",
+  manual_pass:"人工符合", manual_fail:"人工不符合", manual_na:"人工不适用", clear:"撤销当前复核",
+  pending:"待复核",
+};
+const severityKeys = ["critical","high","medium","low","info","unrated"];
+const reviewChoices = ["confirmed","false_positive","risk_request","manual_pass","manual_fail","manual_na","clear"];
+const errors = {
+  INVALID_CREDENTIALS:"账号或密码有误", ROLE_FORBIDDEN:"账号没有此操作的权限", AUTH_REQUIRED:"请先登录",
+  SELF_APPROVAL_FORBIDDEN:"请由另一位有审批权限的人员处理", TARGETS_AND_PACKS_REQUIRED:"请选择资产及规则 Profile",
+  PACK_NOT_ACTIVE:"所选规则包尚未启用", NO_COMPATIBLE_TARGETS:"所选资产与规则包不匹配",
+  REVIEW_VERSION_CONFLICT:"复核结论已更新，请刷新后重试", INVALID_VALID_UNTIL:"有效期须填写 YYYY-MM-DD 文本",
+  REVIEW_DECISION_OR_REASON_INVALID:"请选择人工结论并填写理由", EXPORT_ROW_LIMIT:"可复核项超过 10,000，需缩小导出范围",
+};
+
+function el(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+function pill(value) {
+  const node = el("span", labels[value] || value || "待复核", "pill");
+  node.dataset.value = value || "pending";
+  return node;
+}
+function action(text, fn, className) {
+  const button = el("button", text, className);
+  button.type = "button";
+  button.addEventListener("click", () => run(fn, button));
+  return button;
+}
+function notice(text, error = false) {
+  const box = byId("notice");
+  box.textContent = text || "";
+  box.hidden = !text;
+  box.classList.toggle("error", error);
+}
+async function run(fn, button) {
+  if (button) button.disabled = true;
+  try { return await fn(); }
+  catch (err) {
+    if (err.message === "AUTH_REQUIRED") showLogin();
+    notice(errors[err.message] || err.message, true);
+    if (byId("modal").open) byId("modal-body").prepend(el("p", errors[err.message] || err.message));
+    return undefined;
+  } finally { if (button) button.disabled = false; }
+}
+function roles(...names) { return view.roles.some(role => names.includes(role)); }
+// Send same-origin requests with the current CSRF token and decode structured API errors.
+async function api(path, options = {}) {
+  const method = options.method || "GET";
+  const headers = { ...options.headers };
+  if (view.csrf) headers["X-CSRF-Token"] = view.csrf;
+  let body = options.body;
+  if (body && !(body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(body);
+  }
+  const response = await fetch("/api/v1" + path, { method, headers, body });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw Error(error.error || ("请求失败 " + response.status));
+  }
+  return options.download ? response.blob() : response.json();
+}
+const post = (path, body = {}, extra = {}) => api(path, { method:"POST", body, ...extra });
+const dateTime = value => value ? new Date(value * 1000).toLocaleString("zh-CN") : "—";
+const isActive = state => ["queued","running","canceling"].includes(state);
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = el("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function upload(file) {
+  const form = new FormData();
+  form.append("file", file);
+  return form;
+}
+function showLogin() {
+  document.querySelectorAll(".screen").forEach(node => { node.hidden = true; });
+  byId("login").hidden = false;
+  byId("navigation").hidden = true;
+  byId("account").hidden = true;
+  view.csrf = "";
+  view.user = null;
+}
+async function sessionOpened(user) {
+  view.csrf = user.csrf;
+  view.user = user.user;
+  view.roles = user.roles;
+  byId("login").hidden = true;
+  byId("navigation").hidden = false;
+  byId("account").hidden = false;
+  byId("username").textContent = user.user;
+  document.querySelector('[data-page="launch"]').hidden = !roles("admin","operator");
+  await show("home");
+}
+async function show(page) {
+  if (page === "launch" && !roles("admin","operator")) {
+    notice("当前账号没有发起扫描权限。", true);
+    return;
+  }
+  view.page = page;
+  notice("");
+  document.querySelectorAll(".screen").forEach(node => { node.hidden = node.id !== page; });
+  document.querySelectorAll("nav button").forEach(node => {
+    if (node.dataset.page === page) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  });
+  await { home:home, packs:packPage, launch:launchPage, results:resultsPage }[page]();
+}
+function metric(title, value, handler) {
+  const node = handler ? action("", handler, "metric") : el("div", undefined, "metric");
+  node.append(el("strong", value), el("span", title));
+  return node;
+}
+function listRow(left, right) {
+  const row = el("div", undefined, "toolbar spread group");
+  row.append(left, right);
+  return row;
+}
+async function home() {
+  const [assets, packs, records] = await Promise.all([api("/assets"), api("/rule-packs"), api("/scans")]);
+  byId("home-metrics").replaceChildren(
+    metric("已登记资产", assets.length), metric("启用规则包", packs.filter(p => p.state === "active").length),
+    metric("正在执行", records.filter(r => isActive(r.state)).length),
+    metric("近期扫描记录", records.length),
+  );
+  const recent = byId("recent");
+  recent.replaceChildren();
+  for (const record of records.slice(0, 8)) {
+    recent.append(listRow(action(dateTime(record.created) + " · " + record.id.slice(0,8),
+      async () => { view.run = record.id; view.marked.clear(); await show("results"); }, "link"), pill(record.state)));
+  }
+  if (!records.length) recent.append(el("p", "尚无扫描记录。", "empty"));
+}
+async function packPage() {
+  const [packs, mappings] = await Promise.all([api("/rule-packs"), api("/mappings")]);
+  byId("pack-upload-label").hidden = !roles("admin", "maintainer");
+  byId("mapping-form").hidden = !roles("admin", "maintainer");
+  const list = byId("pack-list");
+  list.replaceChildren();
+  for (const pack of packs) {
+    const card = el("article", undefined, "pack");
+    const head = el("div", undefined, "toolbar spread");
+    head.append(el("h2", pack.title + " " + pack.version), pill(pack.state));
+    card.append(head, el("p", [pack.counts.total + " 项", pack.counts.probe_defined + " 个探针",
+      pack.counts.pending_adapter + " 项未适配", pack.counts.manual + " 项人工核验"].join(" · ")));
+    const profiles = el("p", pack.profiles.map(p => p.id + " " + p.expanded_count).join(" · "));
+    card.append(profiles, el("code", pack.digest));
+    if (roles("admin","approver")) {
+      const verb = pack.state === "active" ? "disable" : "publish";
+      card.append(action(verb === "publish" ? "审批并启用" : "停用",
+        async () => { await post("/rule-packs/" + pack.digest + "/" + verb); await packPage(); }));
+    }
+    list.append(card);
+  }
+  if (!packs.length) list.append(el("p", "尚无可选规则包。", "empty"));
+  const content = byId("mappings");
+  content.replaceChildren();
+  for (const map of mappings) {
+    const info = el("div");
+    info.append(el("strong", map.src_rule + " → " + map.dst_rule), el("p", map.reason));
+    const buttons = el("div", undefined, "toolbar");
+    buttons.append(pill(map.state));
+    if (roles("admin","approver")) {
+      const verb = map.state === "active" ? "disable" : "publish";
+      buttons.append(action(verb === "publish" ? "审核并启用" : "停用",
+        async () => { await post("/mappings/" + map.id + "/" + verb); await packPage(); }));
+    }
+    content.append(listRow(info, buttons));
+  }
+  if (!mappings.length) content.append(el("p", "暂无映射。", "empty"));
+}
+function choice(parent, text, name, value, pack) {
+  const label = el("label", undefined, "choice");
+  const input = el("input");
+  input.type = "checkbox";
+  input.name = name;
+  input.value = value;
+  if (pack) input.dataset.pack = pack;
+  label.append(input, el("span", text));
+  parent.append(label);
+}
+// Group selected profiles by their immutable rule pack digest before preflight.
+function scanPayload() {
+  const targets = [...document.querySelectorAll('input[name="target"]:checked')].map(e => e.value);
+  const grouped = new Map();
+  for (const node of document.querySelectorAll('input[name="profile"]:checked')) {
+    if (!grouped.has(node.dataset.pack)) grouped.set(node.dataset.pack, []);
+    grouped.get(node.dataset.pack).push(node.value);
+  }
+  return {targets, packs:[...grouped].map(([digest, profiles]) => ({digest, profiles}))};
+}
+function resetPreflight() {
+  view.preflight = null;
+  byId("start-scan").disabled = true;
+  byId("preflight").hidden = true;
+}
+async function launchPage() {
+  const [assets, packs] = await Promise.all([api("/assets"),api("/rule-packs")]);
+  resetPreflight();
+  const assetBox = byId("asset-options");
+  const profileBox = byId("profile-options");
+  assetBox.replaceChildren();
+  profileBox.replaceChildren();
+  for (const asset of assets) choice(assetBox, (asset.label || asset.id) + (asset.mode === "demo" ? "（模拟）" : ""), "target", asset.id);
+  for (const pack of packs.filter(p => p.state === "active")) {
+    const group = el("div", undefined, "group");
+    group.append(el("strong", pack.title + " " + pack.version));
+    for (const p of pack.profiles) choice(group, p.source_label + " · " + p.expanded_count + " 项", "profile", p.id, pack.digest);
+    profileBox.append(group);
+  }
+  if (!assets.length) assetBox.append(el("p", "请先在部署端登记授权资产。", "empty"));
+  if (!profileBox.children.length) profileBox.append(el("p", "请先在规则管理中审批并启用规则包。", "empty"));
+}
+function selectOptions(node, options, first) {
+  node.replaceChildren();
+  if (first !== undefined) node.append(new Option(first, ""));
+  for (const x of options) node.append(new Option(labels[x] || x, x));
+}
+function refreshSelection() {
+  byId("selection-caption").textContent = view.marked.size ? "已选择 " + view.marked.size + " 项" : "";
+  const selectable = view.rows.filter(row => row.verdict === "fail" || row.verdict === "manual");
+  byId("select-page").checked = selectable.length > 0 && selectable.every(row => view.marked.has(row.id));
+}
+async function resultsPage() {
+  view.records = await api("/scans");
+  const select = byId("run-select");
+  select.replaceChildren();
+  if (!view.records.length) {
+    select.append(new Option("尚无扫描", ""));
+    view.run = null;
+  } else {
+    for (const record of view.records) select.append(new Option(
+      dateTime(record.created) + " · " + record.id.slice(0,8) + " · " + labels[record.state], record.id));
+    if (!view.records.some(r => r.id === view.run)) view.run = view.records[0].id;
+    select.value = view.run;
+  }
+  view.cursor = null;
+  await findings();
+}
+function filters(cursor) {
+  const query = new URLSearchParams();
+  for (const [id, param] of [["severity-filter","severity"],["verdict-filter","verdict"],["review-filter","review_state"]]) {
+    if (byId(id).value) query.set(param, byId(id).value);
+  }
+  if (cursor) query.set("cursor", cursor);
+  return query;
+}
+// Refresh coverage and result rows together. Ignore responses for a scan the user has already left.
+async function findings() {
+  const current = view.run;
+  byId("findings").hidden = !current;
+  byId("coverage-box").hidden = !current;
+  byId("review-actions").hidden = !roles("admin","auditor");
+  if (!current) {
+    byId("run-summary").textContent = "尚无扫描记录。";
+    byId("severities").replaceChildren();
+    byId("cancel-run").hidden = true;
+    return;
+  }
+  const query = filters(view.cursor);
+  const [scan, results] = await Promise.all([api("/scans/" + current),api("/scans/" + current + "/results?" + query)]);
+  if (view.run !== current || view.page !== "results") return;
+  view.runState = scan.state;
+  const option = byId("run-select").selectedOptions[0];
+  if (option) option.textContent = dateTime(scan.created) + " · " + current.slice(0,8) + " · " + labels[scan.state];
+  byId("select-filter").hidden = !roles("admin","auditor");
+  const demo = scan.preflight.some(row => row.target.startsWith("demo-"));
+  byId("run-summary").textContent = labels[scan.state] + " · 已记录 " + scan.recorded + "/" + scan.planned
+    + (scan.incomplete ? " · 覆盖不完整" : "") + (demo ? " · 模拟资产" : "")
+    + (scan.automatic_pass_rate === null ? "" : " · 自动检查通过率 " + (scan.automatic_pass_rate*100).toFixed(1) + "%");
+  byId("cancel-run").hidden = !roles("admin","operator") || !["queued","running"].includes(scan.state);
+  const coverage = byId("coverage");
+  coverage.replaceChildren(el("p", Object.entries(scan.coverage).map(([key,n]) => (labels[key] || key) + " " + n).join(" · ") || "暂无结果。"));
+  for (const target of scan.targets) coverage.append(listRow(el("span", target.target_id), pill(target.state)));
+  byId("severities").replaceChildren(...severityKeys.map(key => {
+    const item = metric(labels[key] + "告警", scan.severities[key] || 0, async () => {
+      byId("severity-filter").value = byId("severity-filter").value === key ? "" : key;
+      byId("verdict-filter").value = "fail";
+      view.cursor = null;
+      await findings();
+    });
+    item.setAttribute("aria-pressed", String(byId("severity-filter").value === key));
+    return item;
+  }));
+  view.rows = results.rows;
+  view.nextCursor = results.next_cursor;
+  const tbody = byId("result-rows");
+  tbody.replaceChildren();
+  for (const row of view.rows) {
+    const tr = el("tr");
+    const check = el("input");
+    check.type = "checkbox";
+    check.setAttribute("aria-label", "选择 " + row.clause);
+    check.disabled = !["fail","manual"].includes(row.verdict);
+    check.checked = view.marked.has(row.id);
+    check.addEventListener("change", () => {
+      if (check.checked) view.marked.set(row.id, row.stamp);
+      else view.marked.delete(row.id);
+      refreshSelection();
+    });
+    for (const cell of [check, el("span", row.target_id),
+      action(row.clause + "  " + row.title, () => detail(row.id), "link"),
+      pill(row.severity), pill(row.verdict), pill(row.stamp[1])]) {
+      const td = el("td");
+      td.append(cell);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  if (!view.rows.length) {
+    const tr = el("tr"), td = el("td", "没有匹配的检查结果。", "empty");
+    td.colSpan = 6;
+    tr.append(td);
+    tbody.append(tr);
+  }
+  byId("next-page").disabled = !view.nextCursor;
+  refreshSelection();
+}
+function modal(title, ...children) {
+  const dialog = byId("modal");
+  byId("modal-title").textContent = title;
+  byId("modal-body").replaceChildren(...children);
+  if (!dialog.open) dialog.showModal();
+}
+function field(title, input) {
+  const label = el("label", title);
+  label.append(input);
+  return label;
+}
+function reviewForm(choices, submit) {
+  const form = el("form", undefined, "modal-form");
+  const selector = el("select");
+  selectOptions(selector, choices);
+  const reason = el("textarea");
+  reason.required = true;
+  reason.maxLength = 1500;
+  const date = el("input");
+  date.type = "date";
+  const until = field("有效期", date);
+  function expiry() { until.hidden = selector.value !== "risk_request"; date.required = !until.hidden; }
+  selector.addEventListener("change", expiry);
+  expiry();
+  const button = el("button", "提交", "primary");
+  form.append(field("结论", selector), field("理由", reason), until, button);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    run(() => submit({decision:selector.value,reason:reason.value,valid_until:until.hidden ? null : date.value}), button);
+  });
+  return form;
+}
+async function detail(id) {
+  const data = await api("/results/" + id);
+  const r = data.result, src = data.rule.source;
+  const details = [
+    el("p", r.target_id + " · " + data.source.filename + " · 印刷页 " + src.printed_page + " · Audit PDF 页 " + src.audit_pdf_page),
+    el("p", data.rule.audit.description_excerpt || data.rule.audit.criteria),
+    el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:r.evidence}, null, 2)),
+    el("h2", "整改建议"), el("p", data.rule.remediation.recommendation_zh),
+  ];
+  if (data.rule.remediation.source_excerpt) details.push(el("p", data.rule.remediation.source_excerpt));
+  if (data.history.length) {
+    const history = el("details");
+    history.append(el("summary", "复核记录"));
+    for (const row of data.history) history.append(el("p", [dateTime(row.created),row.actor,labels[row.decision],row.reason].join(" · ")));
+    details.push(history);
+  }
+  if (roles("admin","auditor") && ["fail","manual"].includes(r.verdict)) {
+    const choices = r.verdict === "manual" ? ["manual_pass","manual_fail","manual_na"] : ["confirmed","false_positive","risk_request"];
+    if (r.verdict === "manual" && r.stamp[1] === "manual_fail") choices.push("confirmed","false_positive","risk_request");
+    if (r.stamp[1]) choices.push("clear");
+    details.push(reviewForm(choices, async input => {
+      await post("/results/" + id + "/review", {...input,expected:r.stamp});
+      byId("modal").close();
+      view.marked.delete(id);
+      await findings();
+      notice("复核已保存。");
+    }));
+  }
+  if (roles("admin","approver") && r.stamp[1] === "risk_request") {
+    const reason = el("input"), controls = el("div", undefined, "toolbar");
+    const submit = async decision => {
+      await post("/results/" + id + "/risk", {action:decision,reason:reason.value,expected:r.stamp});
+      byId("modal").close();
+      await findings();
+    };
+    controls.append(field("审批理由", reason), action("批准", () => submit("approve"), "primary"),
+      action("驳回", () => submit("reject")));
+    details.push(controls);
+  }
+  modal(r.clause + "  " + r.title, ...details);
+}
+// Commit the server-side preview for the captured scan, then offer its per-row receipt.
+function confirmPreview(title, op, preview, capturedRun = view.run) {
+  const c = preview.counts || {eligible:preview.count,error:0,skipped:0};
+  const line = el("p", "可提交 " + c.eligible + " 项 · 跳过 " + c.skipped + " 项 · 错误 " + c.error + " 项");
+  modal(title, line, action("确认并应用", async () => {
+    const receipt = await post("/scans/" + capturedRun + "/" + op + "/" + preview.preview + "/commit");
+    view.marked.clear();
+    await findings();
+    modal("处理回执", el("p", "成功 " + receipt.counts.applied + " 项 · 错误 " + receipt.counts.error + " 项 · 跳过 " + receipt.counts.skipped + " 项"),
+      action("下载逐行回执", async () => {
+        const data = await api("/scans/" + capturedRun + "/receipts/" + preview.preview, {download:true});
+        download(data, "receipt-" + preview.preview.slice(0,8) + ".xlsx");
+      }));
+  }, "primary"));
+}
+
+document.querySelectorAll("nav button").forEach(node => node.addEventListener("click", () => run(() => show(node.dataset.page))));
+document.querySelectorAll("[data-go]").forEach(node => node.addEventListener("click", () => run(() => show(node.dataset.go))));
+byId("login-form").addEventListener("submit", event => {
+  event.preventDefault();
+  run(async () => {
+    const form = event.currentTarget || byId("login-form");
+    const user = await post("/login", Object.fromEntries(new FormData(form)));
+    form.reset();
+    await sessionOpened(user);
+  });
+});
+byId("logout").addEventListener("click", () => run(async () => { await post("/logout"); showLogin(); }));
+byId("pack-upload-label").addEventListener("click", () => byId("pack-upload").click());
+byId("choose-import-review").addEventListener("click", () => byId("import-review").click());
+byId("pack-upload").addEventListener("change", event => run(async () => {
+  const file = event.target.files[0];
+  if (!file) return;
+  event.target.value = "";
+  await post("/rule-packs/import", upload(file));
+  await packPage();
+  notice("已导入规则包，等待审批。");
+}));
+byId("mapping-form").addEventListener("submit", event => {
+  event.preventDefault();
+  run(async () => { await post("/mappings", Object.fromEntries(new FormData(byId("mapping-form")))); await packPage(); });
+});
+byId("scan-form").addEventListener("change", resetPreflight);
+byId("scan-form").addEventListener("submit", event => {
+  event.preventDefault();
+  run(async () => {
+    const payload = scanPayload();
+    const preview = await post("/scans/preflight", payload);
+    if (JSON.stringify(scanPayload()) !== JSON.stringify(payload)) return;
+    view.preflight = {payload,key:crypto.randomUUID()};
+    byId("preflight").hidden = false;
+    byId("start-scan").disabled = preview.targets === 0;
+    const rows = [el("p", "可执行目标 " + preview.targets + " 个，计划检查 " + preview.checks + " 项。")];
+    for (const entry of preview.matrix) rows.push(el("p", entry.target + " · " + entry.pack + " · " + (entry.compatible ? "可执行" : entry.reason)));
+    byId("preflight-output").replaceChildren(...rows);
+  });
+});
+byId("start-scan").addEventListener("click", () => run(async () => {
+  if (!view.preflight) return;
+  const info = view.preflight;
+  const run = await post("/scans", info.payload, {headers:{"Idempotency-Key":info.key}});
+  view.run = run.scan_id;
+  view.marked.clear();
+  await show("results");
+}, byId("start-scan")));
+byId("run-select").addEventListener("change", event => {
+  view.run = event.target.value; view.cursor = null; view.marked.clear();
+  run(findings);
+});
+byId("cancel-run").addEventListener("click", () => run(async () => {
+  if (window.confirm("取消本次扫描？已提交结果会保留。")) { await post("/scans/" + view.run + "/cancel"); await findings(); }
+}));
+byId("refresh-results").addEventListener("click", () => run(findings));
+for (const [id, values] of [["severity-filter",severityKeys],["verdict-filter",["fail","manual","pass","not_applicable","not_evaluated","collection_error"]],["review-filter",["pending",...reviewChoices.filter(x => x !== "clear"),"risk_accepted","risk_rejected"]]]) {
+  selectOptions(byId(id), values, "全部");
+  byId(id).addEventListener("change", () => { view.cursor = null; run(findings); });
+}
+byId("verdict-filter").value = "fail";
+byId("select-page").addEventListener("change", event => {
+  for (const row of view.rows.filter(r => r.verdict === "fail" || r.verdict === "manual")) {
+    if (event.target.checked) view.marked.set(row.id, row.stamp);
+    else view.marked.delete(row.id);
+  }
+  run(findings);
+});
+byId("select-filter").addEventListener("click", event => run(async () => {
+  const id = view.run;
+  const query = filters();
+  const chosen = new Map();
+  let cursor = null;
+  let pages = 0;
+  do {
+    if (cursor) query.set("cursor", cursor);
+    const response = await api("/scans/" + id + "/results?" + query);
+    for (const row of response.rows) {
+      if (row.verdict === "fail" || row.verdict === "manual") chosen.set(row.id, row.stamp);
+    }
+    if (chosen.size > 1000 || ++pages > 30) throw Error("筛选范围过大，请缩小范围后批量处理。");
+    cursor = response.next_cursor;
+  } while (cursor);
+  if (id === view.run) {
+    view.marked = chosen;
+    await findings();
+  }
+}, event.currentTarget));
+byId("first-page").addEventListener("click", () => { view.cursor = null; run(findings); });
+byId("next-page").addEventListener("click", () => { if (view.nextCursor) { view.cursor = view.nextCursor; run(findings); } });
+byId("close-modal").addEventListener("click", () => byId("modal").close());
+byId("batch-review").addEventListener("click", () => run(async () => {
+  if (!view.marked.size) throw Error("请先选择需复核的行。");
+  const rid = view.run;
+  const entries = [...view.marked].map(([id,expected]) => ({id,expected}));
+  modal("批量复核", el("p", "已固定 " + entries.length + " 个结果。"), reviewForm(reviewChoices, async input => {
+    const preview = await post("/scans/" + rid + "/review-batches/preview", {...input,entries});
+    confirmPreview("批量复核预览", "review-batches", preview, rid);
+  }));
+}));
+byId("export-review").addEventListener("click", () => run(async () => {
+  const id = view.run;
+  const data = await post("/scans/" + id + "/review-exports",
+    view.marked.size ? {results:[...view.marked.keys()]} : {}, {download:true});
+  download(data, "review-" + id.slice(0,8) + ".xlsx");
+}));
+byId("import-review").addEventListener("change", event => run(async () => {
+  const file = event.target.files[0], rid = view.run;
+  if (!file) return;
+  event.target.value = "";
+  const preview = await post("/scans/" + rid + "/review-imports", upload(file));
+  confirmPreview("复核表导入预览", "review-imports", preview, rid);
+}));
+byId("inherit-review").addEventListener("click", () => run(async () => {
+  const id = view.run, records = await api("/scans");
+  const eligible = records.filter(r => r.id !== id && ["completed","partial"].includes(r.state));
+  if (!eligible.length) throw Error("没有可作为来源的历史扫描。");
+  const select = el("select");
+  for (const r of eligible) select.append(new Option(dateTime(r.created) + " · " + r.id.slice(0,8), r.id));
+  modal("指定历史扫描", field("历史记录",select), action("预览继承", async () => {
+    const preview = await post("/scans/" + id + "/inheritance", {source_scan_id:select.value});
+    confirmPreview("历史继承预览", "inheritance", preview, id);
+  }, "primary"));
+}));
+// Poll only while the selected scan is active and a detail dialog is closed.
+setInterval(() => {
+  if (view.user && view.page === "results" && view.run && !byId("modal").open && isActive(view.runState)) run(findings);
+}, 3500);
+api("/session").then(sessionOpened).catch(showLogin);
