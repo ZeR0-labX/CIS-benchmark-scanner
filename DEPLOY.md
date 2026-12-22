@@ -53,6 +53,11 @@
 
 ## 4 登记授权目标
 
+平台支持 **Web 页面维护**（推荐）与 **`deploy/assets.json` 文件维护**两种方式，两者可共存：
+
+- **Web 页面维护**：具有 `admin` 或 `operator` 角色的账号可在「资产管理」直接新增/编辑/删除资产、点击「自动获取公钥」探测并固定目标主机公钥、选择 **SSH 密码**或 **SSH 私钥**、可选 **`sudo` / `su root`** 提权方式，并一键测试 SSH 连通性。所有 SSH 密码、私钥和提权密码均使用 `CIS_SECRET_KEY` 派生的 Fernet 密钥加密存入数据库 `assets` 表，接口与页面绝不回传或还原明文。
+- **文件维护**：
+
 1. 以 `deploy/assets.example.json` 为字段示例，在 `deploy/assets.json` 维护审批过的目标和实际版本。示例地址保留给文档，请替换为真实授权资产。每个 daemon 使用不同的 `id`，同宿主使用同一 `host_id`。同一个 Kubernetes 或 Swarm 集群共用登记的集群标识。默认情况下同一集群范围分配给首个合格目标。当前传输层由用户预先登记版本和角色，采集阶段还核对目标侧 `asset_id`。
 2. 经可信渠道获取 SSH 主机公钥，填写 `host_key`。密钥未知或变更时 Worker 会拒绝连接。私钥与可选 `passphrase_ref` 文件放在 `deploy/credentials/`，文件名与 `key_ref` 相符，Linux 部署只允许 Worker 容器的 UID 10001 读取。可使用外部密钥系统更新该目录。跳板机通过资产的 `bastion` 对象指定，字段与目标的 `host`、`port`、`username`、`host_key`、`key_ref`、`passphrase_ref` 相同。每跳独立验证。
 3. 在目标 Linux 安装 Python 3.10+，创建无 Docker 组、无通用 sudo 权限的专用 SSH 用户。将源码目录的 `scanner/collector.py`（离线包为 `deploy/collector.py`）和授权配置分别安装到 `/opt/cis-scanner/collector.py` 与 `/etc/cis-scanner/collector.json`。程序、配置及上级目录由 root 所有，扫描账号只读。按示例填写 `asset_id`、启用操作和实际路径。若资产 ID 与目标端登记不同，在平台资产追加 `collector_id`。已审核且确认为不适用的路径可配置为 `{"absent":true}`。路径别名必须由运维预先审核并登记。

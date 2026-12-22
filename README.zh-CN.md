@@ -4,18 +4,48 @@
 
 作者：Ethan Zeng
 
-面向已登记资产的只读配置审计平台。工作区中的四个 CIS 规则包随镜像进入草稿库，管理员审批后可选择版本、Profile 和目标。Web 工作台提供覆盖统计、严重度筛选、证据查看、单条和批量复核、Excel 往返和指定历史复核继承。
+面向已登记资产的只读配置审计平台。工作区中的四个 CIS 规则包随镜像进入草稿库，管理员审批后可选择版本、Profile 和目标。Web 工作台提供资产管理（支持 SSH 密码/私钥与 `sudo`/`su root` 切换，凭据加密存储不可回显）、覆盖统计、严重度筛选、证据查看、单条和批量复核、Excel 往返和指定历史复核继承。
 
 ## 一键启动
 
-需要 Docker Engine 或 Docker Desktop 的 Linux 容器模式，以及 Docker Compose V2。首次构建需要访问容器镜像仓库和 PyPI。
+需要 Docker Engine（Kali / Ubuntu / Debian 可通过 `sudo apt install -y docker.io docker-compose-plugin` 安装）或 Docker Desktop 的 Linux 容器模式，以及 Docker Compose V2。首次构建需要访问容器镜像仓库和 PyPI。
 
-| 环境 | 启动演示 |
-| --- | --- |
-| Linux | `bash scripts/deploy.sh --demo` |
-| Windows PowerShell | `.\scripts\deploy.ps1 -Demo` |
+| 环境 | 正式部署 | 启动演示（含模拟资产） |
+| --- | --- | --- |
+| Linux / Kali | `bash scripts/deploy.sh` | `bash scripts/deploy.sh --demo` |
+| Windows PowerShell | `.\scripts\deploy.ps1` | `.\scripts\deploy.ps1 -Demo` |
 
-首次启动会生成 `.env` 和管理员密码。浏览器打开 `http://127.0.0.1:8080`，用 `.env` 中的 `CIS_BOOTSTRAP_USER` 和 `CIS_BOOTSTRAP_PASSWORD` 登录。启用一个内置包后，从「创建扫描」选择对应模拟资产和 Profile。普通部署省略 `--demo` 或 `-Demo`。演示开关只在首次生成配置时设置，之后在 `.env` 中修改 `CIS_DEMO` 并重新启动应用服务。
+首次启动会生成 `.env` 和管理员密码。浏览器打开 `http://127.0.0.1:8080`，用 `.env` 中的 `CIS_BOOTSTRAP_USER` 和 `CIS_BOOTSTRAP_PASSWORD` 登录。进入「规则管理」启用内置包后，在「资产管理」登记目标主机，即可在「创建扫描」发起扫描。演示开关只在首次生成配置时设置，之后在 `.env` 中修改 `CIS_DEMO` 并重新启动应用服务。
+
+更新代码后重新构建并执行数据库迁移：
+
+```bash
+git pull origin main
+docker compose build web
+docker compose run --rm --no-deps init
+docker compose up -d --force-recreate web worker
+```
+
+## 登记目标资产与目标机配置
+
+### 1. 目标 Linux 主机部署只读采集器
+
+目标机需安装 Python 3.10+，将 `scanner/collector.py` 与按实际路径修改后的 `deploy/collector.example.json` 分别放到 `/opt/cis-scanner/collector.py` 和 `/etc/cis-scanner/collector.json`（由 `root` 所有，权限 `644`），并按使用场景二选一暴露 `cis-read-only-collector`：
+
+- **复用已有测试/运维或 `root` 账号（不限制交互式 SSH）**：创建 `/usr/bin/cis-read-only-collector`（权限 `755`）：
+  ```bash
+  sudo tee /usr/bin/cis-read-only-collector > /dev/null <<'EOF'
+  #!/bin/sh
+  exec /usr/bin/python3 -I /opt/cis-scanner/collector.py /etc/cis-scanner/collector.json
+  EOF
+  sudo chmod 755 /usr/bin/cis-read-only-collector
+  ```
+- **专用只读扫描账号（推荐生产环境）**：在目标机 `sshd_config` 中为专用用户配置 `ForceCommand /usr/bin/python3 -I /opt/cis-scanner/collector.py /etc/cis-scanner/collector.json`（详见 [部署文档](DEPLOY.md)）。
+
+### 2. 在平台登记资产
+
+- **Web 页面维护（推荐）**：登录后进入 **「资产管理」→「新增资产」**，输入目标机 IP、SSH 端口与用户名，点击 **「自动获取公钥」** 获取并核对 SSH 主机公钥；支持 **SSH 密码** 或 **SSH 私钥（含可选口令）**，支持直接以 `root` 登录或通过 **`sudo` / `su root`** 切换 root 执行采集，并可一键 **「测试 SSH 连接」**。所有密码与私钥均基于 `CIS_SECRET_KEY` 使用 Fernet 加密落库，API 与页面绝不回传或还原明文凭据。
+- **配置文件维护**：也可沿用 `deploy/assets.json` 与 `deploy/credentials/`（详见 [部署文档](DEPLOY.md)），两种来源可共存。
 
 ## 构建部署包
 
@@ -44,7 +74,7 @@ Compose 部署使用 PostgreSQL，SQLite 仅用于本机开发与冒烟测试。
 
 四个版本的规则包共 672 条，含 159 条已定义探针、241 条待适配自动规则和 272 条人工规则。Worker 对待适配条款记录「未评估」。现有采集器覆盖七类已定义的目标端操作，实际支持范围取决于部署方式、权限、配置来源和规则适用条件。手工条款核验依据和整改页码可在结果详情查看。
 
-当前源码聚焦单项目部署和扫描复核闭环。目标登记由授权运维维护文件。v1.1 中的企业 OIDC、Vault 动态签发、独立特权代理、Swarm 管理节点故障转移、独立不可变审计归档、人工附件存储和 Manual 辅助取证需要后续集成。百万条性能指标待压测。上传可接入 ClamAV，并支持缺失时拒绝导入。Docker 规则中的日志审计探针需要目标机授予适当读取能力，受限账号下遇到权限拒绝会显示采集异常。
+当前源码聚焦单项目部署和扫描复核闭环。目标登记支持在 Web 页面加密维护或由运维维护 `deploy/assets.json` 文件。v1.1 中的企业 OIDC、Vault 动态签发、独立特权代理、Swarm 管理节点故障转移、独立不可变审计归档、人工附件存储和 Manual 辅助取证需要后续集成。百万条性能指标待压测。上传可接入 ClamAV，并支持缺失时拒绝导入。Docker 规则中的日志审计探针需要目标机授予适当读取能力，受限账号下遇到权限拒绝会显示采集异常。
 
 ## 本机验证
 
