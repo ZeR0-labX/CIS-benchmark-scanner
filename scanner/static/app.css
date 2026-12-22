@@ -81,10 +81,15 @@ th:first-child, td:first-child { width: 38px; }
 pre { color: #314a50; white-space: pre-wrap; overflow-wrap: anywhere; background: #f2f6f6; border: 1px solid var(--line); border-radius: 7px; padding: 12px; }
 #notice { border: 1px solid #a9d2ca; border-radius: 8px; background: #e8f4f0; padding: 11px 14px; margin-bottom: 15px; }
 #notice.error { background: #fbe9e5; border-color: #e1b8b1; }
+.modal-error { color: #8b3029; background: #fbe9e5; border: 1px solid #e1b8b1; border-radius: 6px; padding: 8px 10px; margin: 0 0 10px; }
 dialog { width: min(740px, calc(100vw - 22px)); border: 1px solid var(--line); border-radius: 12px; padding: 21px; max-height: 87vh; color: #182e33; }
 dialog::backdrop { background: #1026279c; }
 #modal-body { margin-top: 15px; }
 .modal-form { display: grid; gap: 12px; margin-top: 13px; }
+.inline-row { display: flex; gap: 8px; align-items: center; }
+.inline-row > input { flex: 1; }
+.product-box { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; }
+.muted { color: var(--muted); font-size: .84rem; }
 /* On narrow screens, move navigation above the content and allow dense tables to scroll. */
 @media (max-width: 760px) {
   body { display: block; }

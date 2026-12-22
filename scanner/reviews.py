@@ -44,32 +44,59 @@ def expiry_date(text):
     return boundary
 
 
-def effective(conn, row, seen=None):
+def _fetch_results_by_ids(conn, run_id, ids, chunk_size=500):
+    # Fetch results in bounded IN-clause chunks to avoid N+1 queries on both SQLite and PostgreSQL.
+    unique_ids = sorted(set(ids))
+    records = {}
+    for start in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[start:start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.all(
+            f"SELECT * FROM results WHERE run_id=? AND id IN ({placeholders})",
+            (run_id, *chunk),
+        )
+        for row in rows:
+            records[row["id"]] = row
+    return records
+
+
+def effective(conn, row, seen=None, cache=None):
     # Derive current risk validity from both the expiration time and any inherited source
     # decision.
+    if cache is not None and row["id"] in cache:
+        return cache[row["id"]]
     decision = row["decision"]
     if decision not in {"risk_request", "risk_accepted"}:
+        if cache is not None:
+            cache[row["id"]] = decision
         return decision
     if not row["expiry"] or row["expiry"] <= now():
+        if cache is not None:
+            cache[row["id"]] = "risk_expired"
         return "risk_expired"
     if decision != "risk_accepted":
+        if cache is not None:
+            cache[row["id"]] = decision
         return decision
-    seen = seen or set()
+    seen = set(seen) if seen else set()
     if row["id"] in seen or len(seen) >= 16:
         return "risk_inactive"
     seen.add(row["id"])
     event = conn.one("SELECT source FROM review_events WHERE id=?", (row["review_event"],))
+    result = decision
     if event and event["source"]:
         src = json.loads(event["source"])
         original = conn.one("SELECT * FROM results WHERE id=?", (src["source_result"],))
         if (not original or original["review_event"] != src["source_event"]
-                or effective(conn, original, seen) != "risk_accepted"):
-            return "risk_inactive"
-    return decision
+                or effective(conn, original, seen, cache) != "risk_accepted"):
+            result = "risk_inactive"
+    if cache is not None:
+        cache[row["id"]] = result
+    return result
 
 
-def version_stamp(conn, row):
-    return [row["review_version"], effective(conn, row)]
+def version_stamp(conn, row, cache=None):
+    return [row["review_version"], effective(conn, row, cache=cache)]
 
 
 def review_input(payload):
@@ -84,8 +111,8 @@ def review_input(payload):
     return {"decision": decision, "reason": reason.strip(), "expiry": expiration}
 
 
-def permit_decision(conn, row, action):
-    current = effective(conn, row)
+def permit_decision(conn, row, action, cache=None):
+    current = effective(conn, row, cache=cache)
     manual = row["verdict"] == "manual"
     if action.startswith("manual_"):
         if not manual:
@@ -169,16 +196,18 @@ def batch_preview(db, run, actor, entries, change):
         inputs[result_id] = entry.get("expected")
     with db.connect(write=True) as conn:
         verify_run(conn, run)
+        records = _fetch_results_by_ids(conn, run, inputs.keys())
+        eff_cache = {}
         planned = []
         for result, version in sorted(inputs.items()):
-            record = conn.one("SELECT * FROM results WHERE run_id=? AND id=?", (run, result))
+            record = records.get(result)
             item = {"id": result, "expected": version, "change": change}
             try:
                 if not record:
                     raise ReviewError("RESULT_NOT_FOUND", 404)
-                if version != version_stamp(conn, record):
+                if version != version_stamp(conn, record, cache=eff_cache):
                     raise ReviewError("REVIEW_VERSION_CONFLICT", 409)
-                permit_decision(conn, record, change["decision"])
+                permit_decision(conn, record, change["decision"], cache=eff_cache)
             except ReviewError as exc:
                 item.update(pre_status="error", code=str(exc), http=exc.status)
             planned.append(item)
@@ -206,15 +235,18 @@ def export_xlsx(db, run_id, actor, selected=None):
             records = conn.all("SELECT * FROM results WHERE run_id=? AND verdict IN ('fail','manual') ORDER BY id LIMIT 10001",
                                (run_id,))
         else:
+            unique_selected = sorted(set(selected))
+            fetched = _fetch_results_by_ids(conn, run_id, unique_selected)
             records = []
-            for result_id in sorted(set(selected)):
-                row = conn.one("SELECT * FROM results WHERE run_id=? AND id=?", (run_id, result_id))
+            for result_id in unique_selected:
+                row = fetched.get(result_id)
                 if not row or row["verdict"] not in {"fail", "manual"}:
                     raise ReviewError("EXPORT_SELECTION_INVALID")
                 records.append(row)
         if len(records) > 10_000:
             raise ReviewError("EXPORT_ROW_LIMIT")
-        stamps = {r["id"]: version_stamp(conn, r) for r in records}
+        eff_cache = {}
+        stamps = {r["id"]: version_stamp(conn, r, cache=eff_cache) for r in records}
         export_id = make_preview(conn, run_id, actor, "export", stamps, seconds=30*86400)
         db.audit(conn, actor, "review.export", {"scan": run_id, "export": export_id, "count": len(records)})
     book = Workbook()
@@ -287,6 +319,8 @@ def import_preview(db, config, run, actor, blob):
             if not export or export["expires"] <= now():
                 raise ReviewError("EXPORT_MISSING_OR_EXPIRED")
             stamps = json.loads(export["content"])
+            records_by_id = _fetch_results_by_ids(conn, run, stamps.keys())
+            eff_cache = {}
             rows = sheet.iter_rows(max_col=11)
             if tuple(cell.value for cell in next(rows, [])) != SHEET_COLUMNS:
                 raise ReviewError("WORKBOOK_COLUMNS_INVALID")
@@ -296,6 +330,8 @@ def import_preview(db, config, run, actor, blob):
                 if i > 10001:
                     raise ReviewError("WORKBOOK_ROW_OR_COLUMN_LIMIT")
                 vals = [c.value for c in cells]
+                if len(vals) < 11:
+                    vals.extend([None] * (11 - len(vals)))
                 rid = vals[1] if isinstance(vals[1], str) and ROW_ID.fullmatch(vals[1]) else None
                 row = {"row": i, "id": rid}
                 try:
@@ -304,6 +340,8 @@ def import_preview(db, config, run, actor, blob):
                     if vals[8] in {None, ""}:
                         planned.append(dict(row, pre_status="skipped"))
                         continue
+                    if rid is None:
+                        raise ReviewError("WORKBOOK_ROW_TOKEN_INVALID")
                     if rid in seen:
                         raise ReviewError("DUPLICATE_RESULT_IN_WORKBOOK")
                     seen.add(rid)
@@ -311,15 +349,15 @@ def import_preview(db, config, run, actor, blob):
                     token = export_token(db.secret, export_id, run, rid, expected) if expected is not None else ""
                     if not token or not isinstance(vals[0], str) or not hmac.compare_digest(vals[0], token) or str(vals[2]) != str(expected[0]):
                         raise ReviewError("WORKBOOK_ROW_TOKEN_INVALID")
-                    record = conn.one("SELECT * FROM results WHERE id=? AND run_id=?", (rid, run))
-                    if not record or version_stamp(conn, record) != expected:
+                    record = records_by_id.get(rid)
+                    if not record or version_stamp(conn, record, cache=eff_cache) != expected:
                         raise ReviewError("REVIEW_VERSION_CONFLICT", 409)
                     change = review_input(dict(zip(SHEET_COLUMNS[8:], vals[8:])))
-                    permit_decision(conn, record, change["decision"])
+                    permit_decision(conn, record, change["decision"], cache=eff_cache)
                     planned.append(dict(row, expected=expected, change=change))
                 except (TypeError, ReviewError) as exc:
                     planned.append(dict(row, pre_status="error", code=str(exc) if isinstance(exc, ReviewError) else "WORKBOOK_CELL_INVALID", http=getattr(exc, "status", 422)))
-            duplicate_ids = {x["id"] for x in planned if x.get("code") == "DUPLICATE_RESULT_IN_WORKBOOK"}
+            duplicate_ids = {x["id"] for x in planned if x.get("id") and x.get("code") == "DUPLICATE_RESULT_IN_WORKBOOK"}
             if duplicate_ids:
                 for row in planned:
                     if row.get("id") in duplicate_ids:
@@ -365,23 +403,38 @@ def inheritance_preview(db, run_id, actor, source_id):
         if len(src_rows) > 10000:
             raise ReviewError("INHERITANCE_ROW_LIMIT")
         source_by_scope = {}
+        eff_cache = {}
         for src in src_rows:
-            source_by_scope.setdefault(src["scope_key"], []).append(src)
+            if effective(conn, src, cache=eff_cache) in SOURCE_DECISIONS:
+                source_by_scope.setdefault(src["scope_key"], []).append(src)
+        active_mappings = {}
+        if any(r["pack_digest"] != s["pack_digest"] for r in rows for s in source_by_scope.get(r["scope_key"], ())):
+            for mapping_row in conn.all("SELECT * FROM mappings WHERE state='active'"):
+                key = (mapping_row["src_pack"], mapping_row["src_rule"],
+                       mapping_row["dst_pack"], mapping_row["dst_rule"])
+                active_mappings.setdefault(key, []).append(mapping_row)
         planned = []
         for row in rows:
             candidates = []
             if not row["decision"] and row["evidence_hash"]:
                 for src in source_by_scope.get(row["scope_key"], []):
-                    if row["evidence_hash"] != src["evidence_hash"] or effective(conn, src) not in SOURCE_DECISIONS:
+                    if row["evidence_hash"] != src["evidence_hash"]:
                         continue
-                    mapping = matching_mapping(conn, src, row)
+                    if src["pack_digest"] == row["pack_digest"]:
+                        mapping = {} if src["rule_id"] == row["rule_id"] else None
+                    else:
+                        matches = active_mappings.get(
+                            (src["pack_digest"], src["rule_id"], row["pack_digest"], row["rule_id"]),
+                            (),
+                        )
+                        mapping = matches[0] if len(matches) == 1 else None
                     if mapping is not None:
                         candidates.append((src, mapping))
             if len(candidates) == 1:
                 src, mapping = candidates[0]
-                planned.append({"id": row["id"], "expected": version_stamp(conn, row),
+                planned.append({"id": row["id"], "expected": version_stamp(conn, row, cache=eff_cache),
                                 "source_result": src["id"], "source_event": src["review_event"],
-                                "source_stamp": version_stamp(conn, src),
+                                "source_stamp": version_stamp(conn, src, cache=eff_cache),
                                 "mapping_id": mapping.get("id"), "mapping_revision": mapping.get("revision")})
             else:
                 planned.append({"id":row["id"],"pre_status":"skipped","code":"NO_UNAMBIGUOUS_COMPATIBLE_REVIEW"})

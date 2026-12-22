@@ -3,6 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 
 from openpyxl import load_workbook
@@ -189,6 +190,155 @@ class ScannerFlow(unittest.TestCase):
         self.assertEqual(len(status["targets"]),2)
         self.assertGreater(status["coverage"]["not_evaluated"],0)
         self.assertNotIn("collection_error",status["coverage"])
+
+    def test_spreadsheet_invalid_result_ids_do_not_corrupt_skipped_rows(self):
+        scan = self.start("invalid-ids")
+        finding = self.result(scan, "fail")
+        wb_blob = self.post(f"/scans/{scan}/review-exports", {"results":[finding["id"]]})
+        self.assertEqual(wb_blob.status_code, 200, wb_blob.json)
+        book = load_workbook(BytesIO(wb_blob.data))
+        sheet = book["Findings"]
+        # Row 2: valid row left blank -> skipped
+        # Row 3: invalid result_id with empty decision -> skipped
+        sheet.append(["bad", "invalid-id", 0, "demo-docker", "3.2", "title", "high", "fail", "", "", ""])
+        # Row 4 & 5: two rows with invalid/missing result_id and non-empty decision -> WORKBOOK_ROW_TOKEN_INVALID
+        sheet.append(["bad", "not-hex", 0, "demo-docker", "3.2", "title", "high", "fail", "confirmed", "reason", ""])
+        sheet.append(["bad", "", 0, "demo-docker", "3.2", "title", "high", "fail", "confirmed", "reason", ""])
+        buffer = BytesIO()
+        book.save(buffer)
+        imported = self.client.post(f"/api/v1/scans/{scan}/review-imports",
+            data={"file":(BytesIO(buffer.getvalue()),"input.xlsx")}, headers=self.headers)
+        self.assertEqual(imported.status_code, 200, imported.json)
+        self.assertEqual(imported.json["counts"], {"eligible":0,"error":2,"skipped":2})
+        receipt = self.post(f"/scans/{scan}/review-imports/{imported.json['preview']}/commit", {}).json
+        self.assertEqual(receipt["counts"], {"applied":0,"error":2,"skipped":2})
+        error_codes = [r["code"] for r in receipt["rows"] if r["status"] == "error"]
+        self.assertEqual(error_codes, ["WORKBOOK_ROW_TOKEN_INVALID", "WORKBOOK_ROW_TOKEN_INVALID"])
+
+    def test_graceful_shutdown_releases_lease_for_resume(self):
+        scan = self.start("shutdown", execute=False)
+        first = claim(self.db)
+        stop = threading.Event()
+        stop.set()
+        run_task(self.db, self.config, first, stop_event=stop)
+        with self.db.connect() as conn:
+            task_row = conn.one("SELECT state,lease_until FROM tasks WHERE id=?", (first["id"],))
+        self.assertEqual(task_row["state"], "running")
+        self.assertEqual(task_row["lease_until"], 0)
+        resumed = claim(self.db)
+        self.assertIsNotNone(resumed)
+        self.assertEqual(resumed["id"], first["id"])
+        self.assertGreater(resumed["epoch"], first["epoch"])
+        run_task(self.db, self.config, resumed)
+        status = self.client.get("/api/v1/scans/" + scan).json
+        self.assertEqual(status["state"], "completed")
+        self.assertEqual(status["recorded"], 78)
+
+    def test_database_indexes_and_result_list_projection(self):
+        with self.db.connect() as conn:
+            indexes = {r["name"] for r in conn.all("SELECT name FROM sqlite_master WHERE type='index'")}
+        expected = {
+            "runs_state_created", "runs_created", "results_task",
+            "review_events_result", "previews_expires", "previews_lookup",
+        }
+        self.assertTrue(expected <= indexes, f"missing indexes: {expected - indexes}")
+        self.assertEqual(
+            self.client.post("/api/v1/login", json={"username":"no-such-user","password":"wrong-password-123"}).status_code,
+            401,
+        )
+        scan = self.start("projection")
+        finding = self.result(scan, "fail")
+        self.assertNotIn("evidence", finding)
+        self.assertNotIn("evidence_hash", finding)
+        detail = self.client.get("/api/v1/results/" + finding["id"]).json
+        self.assertIsNotNone(detail["result"]["evidence"])
+        self.assertEqual(detail["rule"]["source"]["clause"], finding["clause"])
+
+    def test_web_asset_management_password_and_key(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        import paramiko
+        from scanner.db import decrypt_secret
+        from scanner.targets import inventory, load_private_key
+
+        host_key = paramiko.Ed25519Key.from_private_key_file if False else None
+        raw_host_key = ed25519.Ed25519PrivateKey.generate()
+        ssh_pub = raw_host_key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+        ).decode("ascii")
+        priv_pem = raw_host_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        ).decode("ascii")
+
+        # 1. Create asset with SSH password
+        payload = {
+            "id": "web-docker-01",
+            "label": "Kali 远程 Docker 01",
+            "host": "192.168.10.20",
+            "port": 22,
+            "username": "cis-scan",
+            "host_key": ssh_pub,
+            "auth_type": "password",
+            "secret": "super-secret-ssh-pass",
+            "architecture": "x86_64",
+            "products": {"docker": {"version": "28.0.0", "roles": ["linux"]}},
+        }
+        created = self.post("/assets", payload)
+        self.assertEqual(created.status_code, 201, created.json)
+        self.assertEqual(created.json["source"], "web")
+        self.assertEqual(created.json["auth_type"], "password")
+        self.assertNotIn("secret", created.json)
+        self.assertNotIn("secret_enc", created.json)
+
+        # Non-operator role (approver) cannot create assets
+        self.assertEqual(
+            self.other.post("/api/v1/assets", json=payload, headers=self.other_headers).status_code,
+            403,
+        )
+
+        # Verify secret is encrypted in DB and decrypts properly
+        loaded = inventory(self.config, db=self.db)["web-docker-01"]
+        self.assertNotEqual(loaded["secret_enc"], "super-secret-ssh-pass")
+        self.assertEqual(decrypt_secret(self.db.secret, loaded["secret_enc"]), "super-secret-ssh-pass")
+
+        # Preflight scan against Web-managed asset works immediately
+        preflight = self.post("/scans/preflight", {
+            "targets": ["web-docker-01"],
+            "packs": [{"digest": self.checksum, "profiles": ["linux-l1"]}],
+        })
+        self.assertEqual(preflight.status_code, 200, preflight.json)
+        self.assertEqual(preflight.json["targets"], 1)
+        self.assertEqual(preflight.json["checks"], 78)
+
+        # 2. Update label without re-entering password keeps existing encrypted secret
+        updated = self.client.patch(
+            "/api/v1/assets/web-docker-01",
+            json={**payload, "label": "更新后的 Docker 01", "secret": ""},
+            headers=self.headers,
+        )
+        self.assertEqual(updated.status_code, 200, updated.json)
+        self.assertEqual(updated.json["label"], "更新后的 Docker 01")
+        loaded_after = inventory(self.config, db=self.db)["web-docker-01"]
+        self.assertEqual(decrypt_secret(self.db.secret, loaded_after["secret_enc"]), "super-secret-ssh-pass")
+
+        # 3. Switch to SSH private key auth
+        key_update = self.client.patch(
+            "/api/v1/assets/web-docker-01",
+            json={**payload, "auth_type": "key", "secret": priv_pem},
+            headers=self.headers,
+        )
+        self.assertEqual(key_update.status_code, 200, key_update.json)
+        self.assertEqual(key_update.json["auth_type"], "key")
+        loaded_key = inventory(self.config, db=self.db)["web-docker-01"]
+        parsed_pkey = load_private_key(decrypt_secret(self.db.secret, loaded_key["secret_enc"]))
+        self.assertIsInstance(parsed_pkey, paramiko.Ed25519Key)
+
+        # 4. Delete Web-managed asset
+        deleted = self.client.delete("/api/v1/assets/web-docker-01", headers=self.headers)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertNotIn("web-docker-01", inventory(self.config, db=self.db))
 
 
 if __name__ == "__main__":

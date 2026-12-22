@@ -3,7 +3,7 @@
 const byId = id => document.getElementById(id);
 // Keep the active session, scan filters, and cross-page result selection in one UI state object.
 const view = { csrf: "", user: null, roles: [], page: "home", run: null, rows: [], marked: new Map(),
-  cursor: null, nextCursor: null, preflight: null, records: [] };
+  cursor: null, cursorStack: [], nextCursor: null, preflight: null, records: [] };
 
 const labels = {
   queued:"排队", running:"执行中", canceling:"取消中", completed:"完成", partial:"部分完成", failed:"失败", canceled:"已取消", done:"完成",
@@ -14,6 +14,7 @@ const labels = {
   risk_rejected:"风险接受驳回", risk_expired:"风险接受已到期", risk_inactive:"来源风险接受失效",
   manual_pass:"人工符合", manual_fail:"人工不符合", manual_na:"人工不适用", clear:"撤销当前复核",
   pending:"待复核",
+  web:"Web 维护", file:"配置文件", demo:"模拟资产", password:"SSH 密码", key:"SSH 私钥",
 };
 const severityKeys = ["critical","high","medium","low","info","unrated"];
 const reviewChoices = ["confirmed","false_positive","risk_request","manual_pass","manual_fail","manual_na","clear"];
@@ -23,6 +24,14 @@ const errors = {
   PACK_NOT_ACTIVE:"所选规则包尚未启用", NO_COMPATIBLE_TARGETS:"所选资产与规则包不匹配",
   REVIEW_VERSION_CONFLICT:"复核结论已更新，请刷新后重试", INVALID_VALID_UNTIL:"有效期须填写 YYYY-MM-DD 文本",
   REVIEW_DECISION_OR_REASON_INVALID:"请选择人工结论并填写理由", EXPORT_ROW_LIMIT:"可复核项超过 10,000，需缩小导出范围",
+  ASSET_ID_INVALID:"资产 ID 仅支持字母、数字、点、下划线和连字符，且不能以 demo- 开头",
+  ASSET_HOST_INVALID:"目标 IP 或主机名格式无效", ASSET_PORT_INVALID:"SSH 端口须为 1-65535 的整数",
+  ASSET_USERNAME_INVALID:"SSH 用户名格式无效", HOST_KEY_INVALID:"SSH 主机公钥格式无效（支持 ssh-ed25519 / ssh-rsa / ecdsa-sha2-nistp256）",
+  ASSET_SECRET_REQUIRED:"请填写 SSH 密码或私钥", SSH_PRIVATE_KEY_INVALID:"SSH 私钥格式无法解析，请检查私钥内容或口令",
+  SSH_KEY_PASSPHRASE_REQUIRED:"该私钥已加密，请填写私钥口令", ASSET_PRODUCTS_INVALID:"请至少配置一个有效的产品版本与角色",
+  ASSET_ALREADY_EXISTS:"该资产 ID 已存在", ASSET_MANAGED_BY_FILE:"该资产由 deploy/assets.json 文件维护，无法在页面覆盖",
+  SSH_AUTH_FAILED:"SSH 认证失败，请检查用户名、密码或私钥", SSH_UNREACHABLE:"无法连接到目标 SSH 端口",
+  HOST_KEY_CHANGED:"目标主机公钥与已登记公钥不一致", HOST_KEY_UNKNOWN:"目标主机公钥无效",
 };
 
 function el(tag, text, className) {
@@ -48,13 +57,27 @@ function notice(text, error = false) {
   box.hidden = !text;
   box.classList.toggle("error", error);
 }
+function uuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
 async function run(fn, button) {
   if (button) button.disabled = true;
   try { return await fn(); }
   catch (err) {
     if (err.message === "AUTH_REQUIRED") showLogin();
-    notice(errors[err.message] || err.message, true);
-    if (byId("modal").open) byId("modal-body").prepend(el("p", errors[err.message] || err.message));
+    const message = errors[err.message] || err.message;
+    notice(message, true);
+    if (byId("modal").open) {
+      const body = byId("modal-body");
+      body.querySelectorAll(".modal-error").forEach(node => node.remove());
+      body.prepend(el("p", message, "modal-error"));
+    }
     return undefined;
   } finally { if (button) button.disabled = false; }
 }
@@ -123,7 +146,7 @@ async function show(page) {
     if (node.dataset.page === page) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
   });
-  await { home:home, packs:packPage, launch:launchPage, results:resultsPage }[page]();
+  await { home:home, assets:assetsPage, packs:packPage, launch:launchPage, results:resultsPage }[page]();
 }
 function metric(title, value, handler) {
   const node = handler ? action("", handler, "metric") : el("div", undefined, "metric");
@@ -149,6 +172,208 @@ async function home() {
       async () => { view.run = record.id; view.marked.clear(); await show("results"); }, "link"), pill(record.state)));
   }
   if (!records.length) recent.append(el("p", "尚无扫描记录。", "empty"));
+}
+function openAssetModal(existing = null) {
+  const form = el("form", undefined, "modal-form");
+  const grid = el("div", undefined, "grid-form");
+  const idInput = el("input");
+  idInput.name = "id"; idInput.required = true; idInput.maxLength = 96;
+  idInput.placeholder = "例如 docker-host-01";
+  idInput.value = existing ? existing.id : "";
+  if (existing) idInput.readOnly = true;
+  const labelInput = el("input");
+  labelInput.name = "label"; labelInput.required = true; labelInput.maxLength = 120;
+  labelInput.placeholder = "例如 Docker 宿主机 01";
+  labelInput.value = existing ? (existing.label || existing.id) : "";
+  const hostInput = el("input");
+  hostInput.name = "host"; hostInput.required = true; hostInput.maxLength = 253;
+  hostInput.placeholder = "例如 192.168.1.100";
+  hostInput.value = existing ? (existing.host || "") : "";
+  const portInput = el("input");
+  portInput.name = "port"; portInput.type = "number"; portInput.min = 1; portInput.max = 65535;
+  portInput.value = existing ? String(existing.port || 22) : "22";
+  const userInput = el("input");
+  userInput.name = "username"; userInput.required = true; userInput.maxLength = 64;
+  userInput.value = existing ? (existing.username || "cis-scan") : "cis-scan";
+  const archSelect = el("select");
+  archSelect.name = "architecture";
+  selectOptions(archSelect, ["x86_64", "aarch64"]);
+  archSelect.value = existing ? (existing.architecture || "x86_64") : "x86_64";
+  grid.append(
+    field("资产 ID", idInput), field("显示名称", labelInput),
+    field("目标 IP / 主机名", hostInput), field("SSH 端口", portInput),
+    field("SSH 用户名", userInput), field("CPU 架构", archSelect),
+  );
+  const hostKeyInput = el("input");
+  hostKeyInput.name = "host_key"; hostKeyInput.required = true;
+  hostKeyInput.placeholder = "ssh-ed25519 AAAA...";
+  hostKeyInput.value = existing ? (existing.host_key || "") : "";
+  const fpText = el("span", "", "muted");
+  const probeBtn = action("自动获取公钥", async () => {
+    const res = await post("/assets/probe-host-key", {
+      host: hostInput.value.trim(),
+      port: Number(portInput.value) || 22,
+    });
+    hostKeyInput.value = res.host_key;
+    fpText.textContent = "已获取 " + res.key_type + " · 指纹 " + res.fingerprint;
+  });
+  const hostKeyRow = el("div", undefined, "inline-row");
+  hostKeyRow.append(hostKeyInput, probeBtn);
+  const hostKeyWrap = el("div");
+  hostKeyWrap.append(el("label", "SSH 主机公钥"), hostKeyRow, fpText);
+  const authSelect = el("select");
+  authSelect.name = "auth_type";
+  selectOptions(authSelect, ["password", "key"]);
+  authSelect.value = existing ? (existing.auth_type || "password") : "password";
+  const passInput = el("input");
+  passInput.type = "password"; passInput.autocomplete = "new-password";
+  passInput.placeholder = existing ? "留空则保持原密码不变" : "输入 SSH 登录密码";
+  const passWrap = field("SSH 密码", passInput);
+  const keyInput = el("textarea");
+  keyInput.rows = 4;
+  keyInput.placeholder = existing ? "留空则保持原私钥不变" : "粘贴 PEM / OpenSSH 私钥内容";
+  const keyFile = el("input");
+  keyFile.type = "file"; keyFile.hidden = true;
+  keyFile.addEventListener("change", async () => {
+    const file = keyFile.files[0];
+    if (!file) return;
+    keyInput.value = await file.text();
+    keyFile.value = "";
+  });
+  const loadKeyBtn = action("从本地文件读取私钥", () => keyFile.click());
+  const passphraseInput = el("input");
+  passphraseInput.type = "password"; passphraseInput.autocomplete = "new-password";
+  passphraseInput.placeholder = "若私钥未设口令可留空";
+  const keyWrap = el("div", undefined, "modal-form");
+  keyWrap.append(field("SSH 私钥内容", keyInput), loadKeyBtn, keyFile, field("私钥口令（可选）", passphraseInput));
+  function toggleAuth() {
+    const isPass = authSelect.value === "password";
+    passWrap.hidden = !isPass;
+    keyWrap.hidden = isPass;
+    passInput.required = isPass && (!existing || existing.auth_type !== "password");
+    keyInput.required = !isPass && (!existing || existing.auth_type !== "key");
+  }
+  authSelect.addEventListener("change", toggleAuth);
+  toggleAuth();
+  const prodSpecs = [
+    { key: "docker", name: "Docker", defaultVer: "28.0.0", roles: ["linux", "swarm_enabled"] },
+    { key: "ubuntu", name: "Ubuntu", defaultVer: "22.04.5", roles: ["server", "workstation"] },
+    { key: "kubernetes", name: "Kubernetes", defaultVer: "1.33.0", roles: ["control_plane", "worker"] },
+  ];
+  const prodBox = el("div", undefined, "product-box");
+  prodBox.append(el("strong", "目标产品与版本"));
+  const prodControls = {};
+  for (const spec of prodSpecs) {
+    const cur = existing && existing.products ? existing.products[spec.key] : null;
+    const enabled = el("input");
+    enabled.type = "checkbox";
+    enabled.checked = existing ? Boolean(cur) : spec.key === "docker";
+    const ver = el("input");
+    ver.value = cur ? cur.version : spec.defaultVer;
+    ver.placeholder = "版本号";
+    const roleBoxes = {};
+    const row = el("div", undefined, "toolbar");
+    const titleLabel = el("label", undefined, "choice");
+    titleLabel.append(enabled, el("span", spec.name));
+    row.append(titleLabel, ver);
+    for (const roleName of spec.roles) {
+      const rb = el("input");
+      rb.type = "checkbox";
+      rb.checked = cur ? cur.roles.includes(roleName) : (spec.key === "docker" && roleName === "linux") || (spec.key === "ubuntu" && roleName === "server") || (spec.key === "kubernetes" && roleName === "control_plane");
+      roleBoxes[roleName] = rb;
+      const rl = el("label", undefined, "choice");
+      rl.append(rb, el("span", roleName));
+      row.append(rl);
+    }
+    prodControls[spec.key] = { enabled, ver, roleBoxes };
+    prodBox.append(row);
+  }
+  const extraGrid = el("div", undefined, "grid-form");
+  const swarmInput = el("input");
+  swarmInput.placeholder = "启用 swarm_enabled 时填写";
+  swarmInput.value = existing ? (existing.swarm_id || "") : "";
+  const clusterInput = el("input");
+  clusterInput.placeholder = "启用 control_plane 时填写";
+  clusterInput.value = existing ? (existing.cluster_id || "") : "";
+  extraGrid.append(field("Swarm ID（可选）", swarmInput), field("Cluster ID（可选）", clusterInput));
+  const submitBtn = el("button", existing ? "保存修改" : "保存资产", "primary");
+  form.append(grid, hostKeyWrap, field("认证方式", authSelect), passWrap, keyWrap, prodBox, extraGrid, submitBtn);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    run(async () => {
+      const products = {};
+      for (const [k, ctrl] of Object.entries(prodControls)) {
+        if (!ctrl.enabled.checked) continue;
+        const selectedRoles = Object.entries(ctrl.roleBoxes).filter(([, cb]) => cb.checked).map(([r]) => r);
+        products[k] = { version: ctrl.ver.value.trim(), roles: selectedRoles };
+      }
+      const payload = {
+        id: idInput.value.trim(),
+        label: labelInput.value.trim(),
+        host: hostInput.value.trim(),
+        port: Number(portInput.value) || 22,
+        username: userInput.value.trim(),
+        host_key: hostKeyInput.value.trim(),
+        auth_type: authSelect.value,
+        secret: authSelect.value === "password" ? passInput.value : keyInput.value,
+        passphrase: authSelect.value === "key" ? passphraseInput.value : null,
+        architecture: archSelect.value,
+        swarm_id: swarmInput.value.trim() || null,
+        cluster_id: clusterInput.value.trim() || null,
+        products,
+      };
+      if (existing) {
+        await api("/assets/" + encodeURIComponent(existing.id), { method: "PATCH", body: payload });
+      } else {
+        await post("/assets", payload);
+      }
+      byId("modal").close();
+      await assetsPage();
+      notice(existing ? "资产已更新。" : "资产已保存。");
+    }, submitBtn);
+  });
+  modal(existing ? "编辑资产 · " + existing.id : "新增扫描资产", form);
+}
+async function assetsPage() {
+  const assets = await api("/assets");
+  const canManage = roles("admin", "operator");
+  byId("new-asset").hidden = !canManage;
+  const list = byId("asset-list");
+  list.replaceChildren();
+  for (const asset of assets) {
+    const card = el("article", undefined, "pack");
+    const head = el("div", undefined, "toolbar spread");
+    const badges = el("div", undefined, "toolbar");
+    badges.append(pill(asset.source || asset.mode));
+    if (asset.mode === "ssh") badges.append(pill(asset.auth_type || "key"));
+    head.append(el("h2", asset.label || asset.id), badges);
+    const meta = asset.mode === "ssh"
+      ? `${asset.id} · ${asset.username}@${asset.host}:${asset.port || 22}`
+      : `${asset.id} · 模拟资产`;
+    const prodSummary = Object.entries(asset.products || {})
+      .map(([name, info]) => `${name} ${info.version} (${(info.roles || []).join(", ")})`)
+      .join(" · ");
+    card.append(head, el("p", meta), el("p", prodSummary || "未配置产品"));
+    if (canManage && asset.mode === "ssh") {
+      const bar = el("div", undefined, "toolbar");
+      bar.append(action("测试 SSH 连接", async () => {
+        await post("/assets/" + encodeURIComponent(asset.id) + "/test");
+        notice("SSH 连接与认证成功：" + asset.id);
+      }));
+      if (asset.source === "web") {
+        bar.append(action("编辑", () => openAssetModal(asset)));
+        bar.append(action("删除", async () => {
+          if (!window.confirm("确定删除资产 " + asset.id + "？")) return;
+          await api("/assets/" + encodeURIComponent(asset.id), { method: "DELETE" });
+          await assetsPage();
+          notice("已删除资产 " + asset.id);
+        }, "danger"));
+      }
+      card.append(bar);
+    }
+    list.append(card);
+  }
+  if (!assets.length) list.append(el("p", "尚无登记资产，点击右上角「新增资产」添加目标主机。", "empty"));
 }
 async function packPage() {
   const [packs, mappings] = await Promise.all([api("/rule-packs"), api("/mappings")]);
@@ -254,6 +479,7 @@ async function resultsPage() {
     select.value = view.run;
   }
   view.cursor = null;
+  view.cursorStack = [];
   await findings();
 }
 function filters(cursor) {
@@ -296,6 +522,7 @@ async function findings() {
       byId("severity-filter").value = byId("severity-filter").value === key ? "" : key;
       byId("verdict-filter").value = "fail";
       view.cursor = null;
+      view.cursorStack = [];
       await findings();
     });
     item.setAttribute("aria-pressed", String(byId("severity-filter").value === key));
@@ -309,6 +536,7 @@ async function findings() {
     const tr = el("tr");
     const check = el("input");
     check.type = "checkbox";
+    check.dataset.id = row.id;
     check.setAttribute("aria-label", "选择 " + row.clause);
     check.disabled = !["fail","manual"].includes(row.verdict);
     check.checked = view.marked.has(row.id);
@@ -332,6 +560,8 @@ async function findings() {
     tr.append(td);
     tbody.append(tr);
   }
+  byId("first-page").disabled = view.cursorStack.length === 0;
+  byId("prev-page").disabled = view.cursorStack.length === 0;
   byId("next-page").disabled = !view.nextCursor;
   refreshSelection();
 }
@@ -436,6 +666,7 @@ byId("login-form").addEventListener("submit", event => {
   });
 });
 byId("logout").addEventListener("click", () => run(async () => { await post("/logout"); showLogin(); }));
+byId("new-asset").addEventListener("click", () => openAssetModal(null));
 byId("pack-upload-label").addEventListener("click", () => byId("pack-upload").click());
 byId("choose-import-review").addEventListener("click", () => byId("import-review").click());
 byId("pack-upload").addEventListener("change", event => run(async () => {
@@ -457,7 +688,7 @@ byId("scan-form").addEventListener("submit", event => {
     const payload = scanPayload();
     const preview = await post("/scans/preflight", payload);
     if (JSON.stringify(scanPayload()) !== JSON.stringify(payload)) return;
-    view.preflight = {payload,key:crypto.randomUUID()};
+    view.preflight = {payload,key:uuid()};
     byId("preflight").hidden = false;
     byId("start-scan").disabled = preview.targets === 0;
     const rows = [el("p", "可执行目标 " + preview.targets + " 个，计划检查 " + preview.checks + " 项。")];
@@ -474,7 +705,7 @@ byId("start-scan").addEventListener("click", () => run(async () => {
   await show("results");
 }, byId("start-scan")));
 byId("run-select").addEventListener("change", event => {
-  view.run = event.target.value; view.cursor = null; view.marked.clear();
+  view.run = event.target.value; view.cursor = null; view.cursorStack = []; view.marked.clear();
   run(findings);
 });
 byId("cancel-run").addEventListener("click", () => run(async () => {
@@ -483,15 +714,19 @@ byId("cancel-run").addEventListener("click", () => run(async () => {
 byId("refresh-results").addEventListener("click", () => run(findings));
 for (const [id, values] of [["severity-filter",severityKeys],["verdict-filter",["fail","manual","pass","not_applicable","not_evaluated","collection_error"]],["review-filter",["pending",...reviewChoices.filter(x => x !== "clear"),"risk_accepted","risk_rejected"]]]) {
   selectOptions(byId(id), values, "全部");
-  byId(id).addEventListener("change", () => { view.cursor = null; run(findings); });
+  byId(id).addEventListener("change", () => { view.cursor = null; view.cursorStack = []; run(findings); });
 }
 byId("verdict-filter").value = "fail";
 byId("select-page").addEventListener("change", event => {
+  const checked = event.target.checked;
   for (const row of view.rows.filter(r => r.verdict === "fail" || r.verdict === "manual")) {
-    if (event.target.checked) view.marked.set(row.id, row.stamp);
+    if (checked) view.marked.set(row.id, row.stamp);
     else view.marked.delete(row.id);
   }
-  run(findings);
+  byId("result-rows").querySelectorAll('input[type="checkbox"]:not(:disabled)').forEach(box => {
+    box.checked = view.marked.has(box.dataset.id);
+  });
+  refreshSelection();
 });
 byId("select-filter").addEventListener("click", event => run(async () => {
   const id = view.run;
@@ -513,8 +748,24 @@ byId("select-filter").addEventListener("click", event => run(async () => {
     await findings();
   }
 }, event.currentTarget));
-byId("first-page").addEventListener("click", () => { view.cursor = null; run(findings); });
-byId("next-page").addEventListener("click", () => { if (view.nextCursor) { view.cursor = view.nextCursor; run(findings); } });
+byId("first-page").addEventListener("click", () => {
+  if (!view.cursorStack.length) return;
+  view.cursor = null;
+  view.cursorStack = [];
+  run(findings);
+});
+byId("prev-page").addEventListener("click", () => {
+  if (!view.cursorStack.length) return;
+  view.cursor = view.cursorStack.pop();
+  run(findings);
+});
+byId("next-page").addEventListener("click", () => {
+  if (view.nextCursor) {
+    view.cursorStack.push(view.cursor);
+    view.cursor = view.nextCursor;
+    run(findings);
+  }
+});
 byId("close-modal").addEventListener("click", () => byId("modal").close());
 byId("batch-review").addEventListener("click", () => run(async () => {
   if (!view.marked.size) throw Error("请先选择需复核的行。");

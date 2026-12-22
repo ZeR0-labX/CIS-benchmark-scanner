@@ -1,6 +1,6 @@
 """Flask application factory and HTTP boundary for scans, rule packs, and review actions."""
 
-from functools import wraps
+from functools import lru_cache, wraps
 from datetime import timedelta
 from io import BytesIO
 import json
@@ -10,7 +10,7 @@ import secrets
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, g, jsonify, request, send_file, session
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from .db import Database, digest, encode, now, uid
 from .packs import SEVERITIES, import_pack
@@ -20,7 +20,10 @@ from .reviews import (
 )
 from .scans import TERMINAL, cancel, create_run, make_plan
 from .settings import settings
-from .targets import asset_view, inventory
+from .targets import (
+    TransportFailure, asset_view, delete_asset, inventory, probe_host_key,
+    test_ssh_connection, upsert_asset,
+)
 
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -32,6 +35,11 @@ APPROVER = {"admin", "approver"}
 REVIEWER = {"admin", "auditor"}
 REVIEW_STATUS = {None, "confirmed", "false_positive", "risk_request", "risk_accepted",
                  "risk_rejected", "risk_expired", "risk_inactive", "manual_pass", "manual_fail", "manual_na"}
+RESULT_LIST_COLUMNS = (
+    "id,run_id,task_id,pack_digest,target_id,scope_key,rule_id,clause,title,severity,"
+    "verdict,reason,review_version,decision,expiry,review_event"
+)
+DUMMY_PASSWORD_HASH = generate_password_hash("dummy-password-for-timing-equalization", method="pbkdf2:sha256:600000")
 
 
 def create_app(config=None):
@@ -44,6 +52,13 @@ def create_app(config=None):
                       SESSION_COOKIE_SECURE=config["secure_cookie"], MAX_CONTENT_LENGTH=26_000_000,
                       PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
     db = Database(config["db"], config["key"])
+
+    @lru_cache(maxsize=32)
+    def cached_pack_content(checksum):
+        # Rule pack content is immutable for a given SHA-256 digest.
+        with db.connect() as conn:
+            row = conn.one("SELECT content FROM packs WHERE digest=?", (checksum,))
+        return json.loads(row["content"]) if row else None
 
     def user_required(roles=None):
         def wrap(function):
@@ -108,8 +123,9 @@ def create_app(config=None):
     @app.errorhandler(ValueError)
     def invalid(exc):
         code = str(exc)
-        return jsonify(error=code if re.fullmatch(r"[A-Z0-9_]{2,95}", code) else "INVALID_REQUEST"), (
-            409 if code in {"IDEMPOTENCY_MISMATCH"} else 422)
+        status = 409 if code in {"IDEMPOTENCY_MISMATCH", "ASSET_ALREADY_EXISTS", "ASSET_MANAGED_BY_FILE"} else (
+            404 if code in {"ASSET_NOT_FOUND"} else 422)
+        return jsonify(error=code if re.fullmatch(r"[A-Z0-9_]{2,95}", code) else "INVALID_REQUEST"), status
 
     @app.errorhandler(413)
     def too_large(_):
@@ -153,7 +169,9 @@ def create_app(config=None):
             raise ReviewError("LOGIN_RATE_LIMIT", 429)
         with db.connect() as conn:
             user = conn.one("SELECT * FROM accounts WHERE username=?", (username,))
-        if not user or not check_password_hash(user["password"], password):
+        # Always run PBKDF2 verification to prevent username-enumeration timing side-channels.
+        password_ok = check_password_hash(user["password"] if user else DUMMY_PASSWORD_HASH, password)
+        if not user or not password_ok:
             with db.connect(write=True) as conn:
                 db.audit(conn, "anonymous", "login.failed", {"subject": digest(subject)})
             raise ReviewError("INVALID_CREDENTIALS", 401)
@@ -177,16 +195,58 @@ def create_app(config=None):
     @app.get("/api/v1/assets")
     @user_required()
     def assets():
-        return jsonify([asset_view(a) for a in inventory(config).values()])
+        return jsonify([asset_view(a) for a in inventory(config, db=db).values()])
+
+    @app.post("/api/v1/assets")
+    @user_required(SCANNER_ROLES)
+    def create_asset():
+        return jsonify(upsert_asset(db, config, json_body(), g.user)), 201
+
+    @app.patch("/api/v1/assets/<asset_id>")
+    @user_required(SCANNER_ROLES)
+    def update_asset(asset_id):
+        return jsonify(upsert_asset(db, config, json_body(), g.user, existing_id=asset_id))
+
+    @app.delete("/api/v1/assets/<asset_id>")
+    @user_required(SCANNER_ROLES)
+    def remove_asset(asset_id):
+        if not delete_asset(db, asset_id, g.user):
+            raise ReviewError("ASSET_NOT_FOUND", 404)
+        return jsonify(ok=True)
+
+    @app.post("/api/v1/assets/probe-host-key")
+    @user_required(SCANNER_ROLES)
+    def asset_probe_host_key():
+        if increase_rate(f"probe:{g.user}", 60) > 20:
+            raise ReviewError("PROBE_RATE_LIMIT", 429)
+        body = json_body()
+        return jsonify(probe_host_key(body.get("host"), body.get("port", 22)))
+
+    @app.post("/api/v1/assets/<asset_id>/test")
+    @user_required(SCANNER_ROLES)
+    def asset_test(asset_id):
+        if increase_rate(f"test:{g.user}", 60) > 20:
+            raise ReviewError("PROBE_RATE_LIMIT", 429)
+        target = inventory(config, db=db).get(asset_id)
+        if not target:
+            raise ReviewError("ASSET_NOT_FOUND", 404)
+        if target["mode"] != "ssh":
+            return jsonify(ok=True, mode=target["mode"])
+        try:
+            return jsonify(test_ssh_connection(target, config["credentials"], secret_key=db.secret))
+        except TransportFailure as exc:
+            raise ReviewError(str(exc), 422) from exc
 
     @app.get("/api/v1/rule-packs")
     @user_required()
     def packs():
         with db.connect() as conn:
-            rows = conn.all("SELECT digest,state,author,content FROM packs ORDER BY pack_id,created DESC")
+            rows = conn.all("SELECT digest,state,author FROM packs ORDER BY pack_id,created DESC")
         output = []
         for row in rows:
-            content = json.loads(row.pop("content"))
+            content = cached_pack_content(row["digest"])
+            if not content:
+                continue
             m = content["manifest"]
             output.append(dict(row, id=m["id"], title=m["target"], version=m["benchmark_version"],
                                counts=m["rule_counts"], profiles=list(content["profiles"].values())))
@@ -371,13 +431,12 @@ def create_app(config=None):
             if not conn.one("SELECT id FROM runs WHERE id=?", (run,)):
                 raise ReviewError("SCAN_NOT_FOUND", 404)
             rows = conn.all(
-                "SELECT *, " + RANK + " AS rank FROM results WHERE " + " AND ".join(predicates)
-                + " ORDER BY rank,id LIMIT 101", parameters,
+                "SELECT " + RESULT_LIST_COLUMNS + ", " + RANK + " AS rank FROM results WHERE "
+                + " AND ".join(predicates) + " ORDER BY rank,id LIMIT 101", parameters,
             )
+            eff_cache = {}
             for row in rows[:100]:
-                row["stamp"] = version_stamp(conn, row)
-                del row["evidence"]
-                del row["evidence_hash"]
+                row["stamp"] = version_stamp(conn, row, cache=eff_cache)
         nxt = f"{rows[99]['rank']}:{rows[99]['id']}" if len(rows) > 100 else None
         return jsonify(rows=rows[:100], next_cursor=nxt)
 
@@ -388,12 +447,12 @@ def create_app(config=None):
             row = conn.one("SELECT * FROM results WHERE id=?", (rid,))
             if not row:
                 raise ReviewError("RESULT_NOT_FOUND", 404)
-            pack = conn.one("SELECT content FROM packs WHERE digest=?", (row["pack_digest"],))
-            body = json.loads(pack["content"])
             history = conn.all("SELECT * FROM review_events WHERE result_id=? ORDER BY created DESC,id DESC LIMIT 100", (rid,))
-            return jsonify(result=dict(row, stamp=version_stamp(conn,row),
-                                       evidence=json.loads(row["evidence"]) if row["evidence"] else None),
-                           rule=body["rules"][row["clause"]], source=body["manifest"]["source"], history=history)
+            stamp = version_stamp(conn, row)
+        body = cached_pack_content(row["pack_digest"])
+        return jsonify(result=dict(row, stamp=stamp,
+                                   evidence=json.loads(row["evidence"]) if row["evidence"] else None),
+                       rule=body["rules"][row["clause"]], source=body["manifest"]["source"], history=history)
 
     @app.post("/api/v1/results/<rid>/review")
     @user_required(REVIEWER)

@@ -1,13 +1,17 @@
 """Shared persistence and transaction helpers for PostgreSQL and local SQLite."""
 
 from contextlib import contextmanager
+import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import queue
 import secrets
 import sqlite3
 from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
 
 
 SCHEMA = """
@@ -27,6 +31,8 @@ CREATE TABLE IF NOT EXISTS runs (
   finished BIGINT, cancel_at BIGINT, owner TEXT NOT NULL, idem TEXT NOT NULL, request_hash TEXT NOT NULL,
   snapshot TEXT NOT NULL, UNIQUE(owner, idem)
 );
+CREATE INDEX IF NOT EXISTS runs_state_created ON runs(state, created, deadline);
+CREATE INDEX IF NOT EXISTS runs_created ON runs(created DESC, id DESC);
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), target_id TEXT NOT NULL,
   snapshot TEXT NOT NULL, state TEXT NOT NULL, lease_until BIGINT NOT NULL DEFAULT 0,
@@ -45,14 +51,18 @@ CREATE TABLE IF NOT EXISTS results (
 );
 CREATE INDEX IF NOT EXISTS findings_page ON results(run_id, severity, verdict, id);
 CREATE INDEX IF NOT EXISTS findings_scope ON results(run_id, scope_key, rule_id, pack_digest);
+CREATE INDEX IF NOT EXISTS results_task ON results(task_id);
 CREATE TABLE IF NOT EXISTS review_events (
   id TEXT PRIMARY KEY, result_id TEXT NOT NULL REFERENCES results(id), created BIGINT NOT NULL,
   actor TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL, expiry BIGINT, source TEXT
 );
+CREATE INDEX IF NOT EXISTS review_events_result ON review_events(result_id, created DESC, id DESC);
 CREATE TABLE IF NOT EXISTS previews (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), owner TEXT NOT NULL,
   kind TEXT NOT NULL, expires BIGINT NOT NULL, content TEXT NOT NULL, receipt TEXT
 );
+CREATE INDEX IF NOT EXISTS previews_expires ON previews(expires);
+CREATE INDEX IF NOT EXISTS previews_lookup ON previews(run_id, owner, kind);
 CREATE TABLE IF NOT EXISTS mappings (
   id TEXT PRIMARY KEY, src_pack TEXT NOT NULL REFERENCES packs(digest), src_rule TEXT NOT NULL,
   dst_pack TEXT NOT NULL REFERENCES packs(digest), dst_rule TEXT NOT NULL,
@@ -65,6 +75,14 @@ CREATE TABLE IF NOT EXISTS audit_head (
 CREATE TABLE IF NOT EXISTS audit_events (
   position BIGINT PRIMARY KEY, created BIGINT NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL, digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assets (
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, host_id TEXT NOT NULL,
+  host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
+  host_key TEXT NOT NULL, auth_type TEXT NOT NULL, secret_enc TEXT NOT NULL,
+  passphrase_enc TEXT, architecture TEXT NOT NULL, cluster_id TEXT, swarm_id TEXT,
+  collector_id TEXT, products TEXT NOT NULL, created BIGINT NOT NULL, updated BIGINT NOT NULL,
+  author TEXT NOT NULL
 );
 INSERT INTO audit_head(id, position, digest) VALUES(1, 0, '') ON CONFLICT DO NOTHING;
 """
@@ -87,38 +105,101 @@ def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def _fernet(secret):
+    key = base64.urlsafe_b64encode(hashlib.sha256(b"cis-asset-secret-v1:" + secret.encode()).digest())
+    return Fernet(key)
+
+
+def encrypt_secret(secret, plaintext):
+    return _fernet(secret).encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(secret, token):
+    try:
+        return _fernet(secret).decrypt(token.encode("ascii")).decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("CREDENTIAL_DECRYPT_FAILED") from exc
+
+
 class Database:
-    def __init__(self, url, secret):
+    def __init__(self, url, secret, pool_size=16):
         self.url = url
         self.secret = secret
         self.postgres = url.startswith(("postgresql://", "postgres://"))
         if not self.postgres and not url.startswith("sqlite:///"):
             raise ValueError("unsupported database URL")
+        self._pool = queue.LifoQueue(maxsize=max(1, pool_size)) if self.postgres else None
+
+    def _acquire_pg(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        while True:
+            try:
+                connection = self._pool.get_nowait()
+            except queue.Empty:
+                return psycopg.connect(self.url, row_factory=dict_row, connect_timeout=8)
+            if not connection.closed and not connection.broken:
+                return connection
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    def _release_pg(self, connection):
+        if not connection.closed and not connection.broken:
+            try:
+                self._pool.put_nowait(connection)
+                return
+            except queue.Full:
+                pass
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+    def close(self):
+        if self._pool is None:
+            return
+        while True:
+            try:
+                connection = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                connection.close()
+            except Exception:
+                pass
 
     @contextmanager
     def connect(self, write=False):
         # Commit successful units of work and roll back failures. SQLite reserves a write
-        # transaction up front.
+        # transaction up front; PostgreSQL reuses pooled connections when healthy.
         if self.postgres:
-            import psycopg
-            from psycopg.rows import dict_row
-            connection = psycopg.connect(self.url, row_factory=dict_row, connect_timeout=8)
+            connection = self._acquire_pg()
         else:
             path = Path(self.url.removeprefix("sqlite:///"))
             path.parent.mkdir(parents=True, exist_ok=True)
             connection = sqlite3.connect(path, timeout=15)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA synchronous=NORMAL")
             if write:
                 connection.execute("BEGIN IMMEDIATE")
+        reusable = self.postgres
         try:
             yield Transaction(connection, self.postgres)
             connection.commit()
         except BaseException:
-            connection.rollback()
+            try:
+                connection.rollback()
+            except Exception:
+                reusable = False
             raise
         finally:
-            connection.close()
+            if reusable:
+                self._release_pg(connection)
+            else:
+                connection.close()
 
     def initialize(self):
         if not self.postgres:

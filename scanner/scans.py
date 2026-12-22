@@ -121,7 +121,7 @@ def make_plan(db, config, payload):
             or len(set(target_ids)) != len(target_ids) or not isinstance(selections, list)
             or not 1 <= len(selections) <= 8):
         raise ValueError("TARGETS_AND_PACKS_REQUIRED")
-    assets = inventory(config)
+    assets = inventory(config, db=db)
     if any(t not in assets for t in target_ids):
         raise ValueError("TARGET_NOT_REGISTERED")
     matrix = []
@@ -133,6 +133,7 @@ def make_plan(db, config, payload):
     if (not isinstance(overrides, dict) or
             any(not isinstance(v, str) or v not in SEVERITIES for v in overrides.values())):
         raise ValueError("SEVERITY_POLICY_INVALID")
+    severity_digest = digest(overrides)
     with db.connect() as conn:
         for selection in selections:
             if not isinstance(selection, dict):
@@ -153,7 +154,7 @@ def make_plan(db, config, payload):
                 error = compatible(asset, manifest, [content["profiles"][profile] for profile in profiles])
                 matrix.append({"pack": manifest["id"], "target": target_id, "compatible": not error,
                                "reason": error, "selected_rules": len(chosen) if not error else 0,
-                               "severity_policy_digest": digest(overrides)})
+                               "severity_policy_digest": severity_digest})
                 if error:
                     continue
                 for cid in manifest["rules_order"]:
@@ -315,8 +316,9 @@ def acknowledge_cancel(db, task):
 
 
 class WorkLease:
-    def __init__(self, db, task):
+    def __init__(self, db, task, stop_event=None):
         self.db, self.task = db, task
+        self.stop_event = stop_event
         self.deadline = task["started"] + 1200
         self.code = None
         self.finished = threading.Event()
@@ -342,7 +344,12 @@ class WorkLease:
             except Exception as exc:
                 LOG.warning("lease renewal unavailable: %s", type(exc).__name__)
 
+    def shutting_down(self):
+        return self.stop_event is not None and self.stop_event.is_set()
+
     def stopped(self):
+        if self.shutting_down():
+            return True
         if self.code is None and now() >= self.deadline:
             self.code = "DEADLINE_EXCEEDED"
         return self.code is not None
@@ -398,21 +405,39 @@ def collect(collector, lease, rule, demo, target_error):
     raise AssertionError("unreachable")
 
 
-def run_task(db, config, task):
+def run_task(db, config, task, stop_event=None):
     try:
-        with WorkLease(db, task) as lease:
+        with WorkLease(db, task, stop_event=stop_event) as lease:
             execute_task(db, config, task, lease)
     finally:
         acknowledge_cancel(db, task)
 
 
+def _flush_results(db, task, lease, pending):
+    if not pending:
+        return True
+    with db.connect(write=True) as conn:
+        if not lease.lock(conn):
+            LOG.info("stale result publication run=%s task=%s epoch=%s", task["run_id"], task["id"], task["epoch"])
+            return False
+        for params in pending:
+            conn.execute(
+                """INSERT INTO results(id,run_id,task_id,pack_digest,target_id,scope_key,rule_id,clause,title,severity,
+                   verdict,reason,evidence,evidence_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(run_id,pack_digest,scope_key,rule_id) DO NOTHING""",
+                params,
+            )
+    pending.clear()
+    return True
+
+
 def execute_task(db, config, task, lease):
     # Resume only missing checks and persist the frozen severity, verdict, and projected
-    # evidence.
+    # evidence in small lease-fenced batches.
     snapshot = json.loads(task["snapshot"])
     errors = None
     try:
-        assets = inventory(config)
+        assets = inventory(config, db=db)
         asset = assets.get(task["target_id"])
         if not asset or snapshot["identity"] != digest(asset):
             errors = "ASSET_ENROLLMENT_CHANGED"
@@ -424,7 +449,9 @@ def execute_task(db, config, task, lease):
                 for key in {c[0] for c in snapshot["checks"]}}
         existing = {(r["pack_digest"], r["clause"], r["scope_key"]) for r in
                     conn.all("SELECT pack_digest,clause,scope_key FROM results WHERE task_id=?", (task["id"],))}
-    with SSHCollector(asset, config["credentials"]) as collector:
+    pending = []
+    last_flush = time.monotonic()
+    with SSHCollector(asset, config["credentials"], secret_key=db.secret) as collector:
         for key, cid, scope, severity in snapshot["checks"]:
             if (key, cid, scope) in existing:
                 continue
@@ -436,18 +463,25 @@ def execute_task(db, config, task, lease):
                 errors = reason
             if lease.stopped():
                 break
-            with db.connect(write=True) as conn:
-                if not lease.lock(conn):
-                    LOG.info("stale result publication run=%s task=%s epoch=%s", task["run_id"], task["id"], task["epoch"])
+            pending.append((
+                uid(), task["run_id"], task["id"], key, task["target_id"], scope, rule["id"], cid, rule["title"],
+                severity, verdict, reason, encode(evidence) if evidence is not None else None,
+                digest(evidence) if evidence is not None else None,
+            ))
+            if len(pending) >= 16 or time.monotonic() - last_flush >= 1.0:
+                if not _flush_results(db, task, lease, pending):
                     return
-                conn.execute(
-                    """INSERT INTO results(id,run_id,task_id,pack_digest,target_id,scope_key,rule_id,clause,title,severity,
-                       verdict,reason,evidence,evidence_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(run_id,pack_digest,scope_key,rule_id) DO NOTHING""",
-                    (uid(), task["run_id"], task["id"], key, task["target_id"], scope, rule["id"], cid, rule["title"],
-                     severity, verdict, reason, encode(evidence) if evidence is not None else None,
-                     digest(evidence) if evidence is not None else None),
-                )
+                last_flush = time.monotonic()
+    if pending and not lease.code:
+        if not _flush_results(db, task, lease, pending):
+            return
+    if lease.shutting_down() and not lease.code:
+        # Release the lease immediately so another worker can resume remaining checks without
+        # waiting for the 30s lease timeout.
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE tasks SET lease_until=0 WHERE id=? AND state='running' AND epoch=?",
+                         (task["id"], task["epoch"]))
+        return
     with db.connect(write=True) as conn:
         if not lease.lock(conn):
             return
@@ -466,25 +500,28 @@ def worker_loop(db, config, stop=None):
     # empty.
     stop = stop or threading.Event()
     workers = max(1, min(16, config["workers"]))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scanner-task") as pool:
-        active = set()
-        while not stop.is_set():
-            for future in list(active):
-                if future.done():
-                    active.remove(future)
+    try:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scanner-task") as pool:
+            active = set()
+            while not stop.is_set():
+                for future in list(active):
+                    if future.done():
+                        active.remove(future)
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            # Error classes only, to keep connection and evidence details out of logs.
+                            LOG.error("scan task aborted: %s", type(exc).__name__)
+                if len(active) < workers:
                     try:
-                        future.result()
+                        task = claim(db)
                     except Exception as exc:
-                        # Error classes only, to keep connection and evidence details out of logs.
-                        LOG.error("scan task aborted: %s", type(exc).__name__)
-            if len(active) < workers:
-                try:
-                    task = claim(db)
-                except Exception as exc:
-                    LOG.error("queue claim failed: %s", type(exc).__name__)
-                    stop.wait(2)
-                    continue
-                if task:
-                    active.add(pool.submit(run_task, db, config, task))
-                    continue
-            stop.wait(0.4)
+                        LOG.error("queue claim failed: %s", type(exc).__name__)
+                        stop.wait(2)
+                        continue
+                    if task:
+                        active.add(pool.submit(run_task, db, config, task, stop))
+                        continue
+                stop.wait(0.4)
+    finally:
+        db.close()

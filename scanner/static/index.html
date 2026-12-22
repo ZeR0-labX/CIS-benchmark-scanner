@@ -14,6 +14,7 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true">C</span><div><strong>CIS</strong><span>基线工作台</span></div></div>
     <nav id="navigation" hidden aria-label="主菜单">
       <button data-page="home">扫描概览</button>
+      <button data-page="assets">资产管理</button>
       <button data-page="packs">规则管理</button>
       <button data-page="launch">创建扫描</button>
       <button data-page="results">扫描结果</button>
@@ -34,6 +35,12 @@
       <header class="page-heading"><div><h1>扫描概览</h1><p>查看资产、已启用的规则包和近期扫描。</p></div><button class="primary" data-go="launch">创建扫描</button></header>
       <div id="home-metrics" class="metrics"></div>
       <section class="panel"><h2>近期扫描</h2><div id="recent"></div></section>
+    </section>
+    <section id="assets" class="screen" hidden>
+      <header class="page-heading"><div><h1>资产管理</h1><p>通过 SSH 密码或私钥维护目标主机，凭据在服务端加密保存。</p></div>
+        <button id="new-asset" class="primary">新增资产</button>
+      </header>
+      <div id="asset-list" class="pack-list"></div>
     </section>
     <section id="packs" class="screen" hidden>
       <header class="page-heading"><div><h1>规则管理</h1><p>按 Benchmark 版本和 Profile 管理只读检查。</p></div>
@@ -92,7 +99,7 @@
           <table><thead><tr><th><input id="select-page" type="checkbox" aria-label="选择本页可复核项目"></th><th>资产</th><th>检查项</th><th>严重度</th><th>判定</th><th>人工结论</th></tr></thead>
           <tbody id="result-rows"></tbody></table>
         </div>
-        <div class="toolbar pagination"><button id="first-page">首页</button><button id="next-page">下一页</button></div>
+        <div class="toolbar pagination"><button id="first-page" disabled>首页</button><button id="prev-page" disabled>上一页</button><button id="next-page" disabled>下一页</button></div>
       </section>
     </section>
   </main>
