@@ -458,6 +458,46 @@ class ScannerFlow(unittest.TestCase):
         status = self.client.get("/api/v1/scans/" + compat_run.json["scan_id"]).json
         self.assertEqual(status["compatibility_mode"], "compatible")
 
+    def test_collector_auto_deploy_script_and_states(self):
+        import ast
+        from scanner.targets import SSHCollector, TransportFailure, _DEPLOY_PY, _build_deploy_script
+
+        # Verify embedded Python bootstrap compiles cleanly and script stays compact
+        ast.parse(_DEPLOY_PY)
+        script = _build_deploy_script("192.168.110.149")
+        self.assertIn("CIS_DEPLOY_NO_PYTHON3", script)
+        self.assertLess(len(script), 16000)
+
+        asset = {"id": "192.168.110.149", "privilege_mode": "sudo"}
+        collector = SSHCollector(asset, self.config["credentials"], secret_key=self.config["key"])
+        # 1. Normal auto-deploy success caches _collector_ready
+        calls = []
+        collector._run_shell_command = lambda s, timeout=15: (calls.append(s) or b"CIS_DEPLOY_OK\n", 0)
+        collector.ensure_collector()
+        collector.ensure_collector()
+        self.assertTrue(collector._collector_ready)
+        self.assertEqual(len(calls), 1)
+
+        # 2. ForceCommand-locked target is accepted without error
+        collector._collector_ready = False
+        collector._run_shell_command = lambda s, timeout=15: (b'{"status":"error","reason":"REQUEST_SIZE_INVALID"}\n', 0)
+        collector.ensure_collector()
+        self.assertTrue(collector._collector_ready)
+
+        # 3. Missing python3 on target reports TARGET_PYTHON3_MISSING
+        collector._collector_ready = False
+        collector._run_shell_command = lambda s, timeout=15: (b"CIS_DEPLOY_NO_PYTHON3\n", 0)
+        with self.assertRaises(TransportFailure) as ctx:
+            collector.ensure_collector()
+        self.assertEqual(str(ctx.exception), "TARGET_PYTHON3_MISSING")
+
+        # 4. Failed privilege escalation during deploy reports PRIVILEGE_ESCALATION_FAILED
+        collector._collector_ready = False
+        collector._run_shell_command = lambda s, timeout=15: (b"", 1)
+        with self.assertRaises(TransportFailure) as ctx2:
+            collector.ensure_collector()
+        self.assertEqual(str(ctx2.exception), "PRIVILEGE_ESCALATION_FAILED")
+
 
 if __name__ == "__main__":
     unittest.main()

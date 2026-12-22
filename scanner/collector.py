@@ -255,7 +255,8 @@ def component(params, config):
         values = []
         prefix = "--" + flag
         for i, arg in enumerate(argv):
-            key = arg.split("=", 1)[0].removeprefix("--")
+            raw_key = arg.split("=", 1)[0]
+            key = raw_key[2:] if raw_key.startswith("--") else raw_key
             if key in blocked and arg.startswith("--"):
                 raise CollectionError("COMPONENT_PRECEDENCE_UNVERIFIED")
             if arg.startswith(prefix + "="):

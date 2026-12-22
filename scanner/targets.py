@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import ExitStack
+import gzip
 import hashlib
 from io import StringIO
 import json
@@ -358,6 +359,80 @@ CLEANUP_PATHS = (
     "/etc/sudoers.d/cis-scanner",
     "/etc/ssh/sshd_config.d/cis-scan.conf",
 )
+
+AUTO_DEPLOY_OPERATIONS = [
+    "linux.stat_metadata",
+    "linux.audit_path_watch",
+    "debian.installed_packages",
+    "linux.mountinfo",
+    "linux.component_flag",
+    "linux.sshd_effective_setting",
+    "linux.systemd_unit_state",
+]
+
+AUTO_DEPLOY_CANDIDATE_PATHS = {
+    "docker.config_directory": ["/etc/docker"],
+    "docker.containerd_binary": ["/usr/bin/containerd", "/usr/bin/docker-containerd"],
+    "docker.containerd_config": ["/etc/containerd/config.toml"],
+    "docker.containerd_shim": ["/usr/bin/containerd-shim", "/usr/bin/docker-containerd-shim"],
+    "docker.containerd_shim_v2": ["/usr/bin/containerd-shim-runc-v2"],
+    "docker.containerd_socket": ["/run/containerd/containerd.sock", "/var/run/containerd/containerd.sock"],
+    "docker.daemon_binary": ["/usr/bin/dockerd"],
+    "docker.daemon_config": ["/etc/docker/daemon.json"],
+    "docker.debian_defaults": ["/etc/default/docker"],
+    "docker.rhel_defaults": ["/etc/sysconfig/docker"],
+    "docker.runc_binary": ["/usr/bin/runc", "/usr/sbin/runc", "/usr/bin/docker-runc"],
+    "docker.service_fragment": ["/usr/lib/systemd/system/docker.service", "/lib/systemd/system/docker.service"],
+    "docker.socket_fragment": ["/usr/lib/systemd/system/docker.socket", "/lib/systemd/system/docker.socket"],
+    "docker.unix_socket": ["/run/docker.sock", "/var/run/docker.sock"],
+    "kube.admin_credentials": ["/etc/kubernetes/admin.conf", "/etc/kubernetes/super-admin.conf"],
+    "kube.apiserver_manifest": ["/etc/kubernetes/manifests/kube-apiserver.yaml"],
+    "kube.controller_manager_config": ["/etc/kubernetes/controller-manager.conf"],
+    "kube.controller_manager_manifest": ["/etc/kubernetes/manifests/kube-controller-manager.yaml"],
+    "kube.etcd_data_dir": ["/var/lib/etcd"],
+    "kube.etcd_manifest": ["/etc/kubernetes/manifests/etcd.yaml"],
+    "kube.kubelet_config_yaml": ["/var/lib/kubelet/config.yaml"],
+    "kube.kubelet_kubeconfig": ["/etc/kubernetes/kubelet.conf"],
+    "kube.kubelet_service_config": ["/etc/systemd/system/kubelet.service.d/kubeadm.conf"],
+    "kube.scheduler_config": ["/etc/kubernetes/scheduler.conf"],
+    "kube.scheduler_manifest": ["/etc/kubernetes/manifests/kube-scheduler.yaml"],
+}
+
+_DEPLOY_PY = (
+    "import base64,gzip,hashlib,json,os,sys;"
+    "raw=gzip.decompress(base64.b64decode(sys.argv[1]));"
+    "meta=json.loads(base64.b64decode(sys.argv[2]).decode());"
+    "py=sys.argv[3];"
+    "cp='/opt/cis-scanner/collector.py';cf='/etc/cis-scanner/collector.json';wr='/usr/bin/cis-read-only-collector';"
+    "want=hashlib.sha256(raw).hexdigest();"
+    "ok=os.path.isfile(cp) and os.path.isfile(cf) and os.path.isfile(wr);"
+    "ok=ok and hashlib.sha256(open(cp,'rb').read()).hexdigest()==want;"
+    "ok=ok and json.loads(open(cf,'r',encoding='utf-8').read()).get('asset_id')==meta['asset_id'];"
+    "os.makedirs('/opt/cis-scanner',mode=0o755,exist_ok=True);"
+    "os.makedirs('/etc/cis-scanner',mode=0o755,exist_ok=True);"
+    "paths={};"
+    "[paths.__setitem__(k,list(dict.fromkeys(os.path.realpath(p) for p in v if os.path.exists(p))) or {'absent':True}) for k,v in meta['candidates'].items()];"
+    "cfg={'asset_id':meta['asset_id'],'operations':meta['operations'],'paths':paths};"
+    "(not ok) and (open(cp,'wb').write(raw),os.chmod(cp,0o755),open(cf,'w',encoding='utf-8').write(json.dumps(cfg,indent=2)),os.chmod(cf,0o644),open(wr,'w',encoding='utf-8').write('#!/bin/sh'+chr(10)+'exec '+py+' -I '+cp+' '+cf+chr(10)),os.chmod(wr,0o755));"
+    "print('CIS_DEPLOY_OK')"
+)
+
+
+def _build_deploy_script(asset_id):
+    collector_bytes = Path(__file__).with_name("collector.py").read_bytes()
+    col_b64 = base64.b64encode(gzip.compress(collector_bytes, compresslevel=9)).decode("ascii")
+    meta_b64 = base64.b64encode(json.dumps({
+        "asset_id": asset_id,
+        "operations": AUTO_DEPLOY_OPERATIONS,
+        "candidates": AUTO_DEPLOY_CANDIDATE_PATHS,
+    }, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return (
+        "PY=$(command -v python3 || command -v python3.12 || command -v python3.11 "
+        "|| command -v python3.10 || command -v python3.9 || command -v python3.8 "
+        "|| command -v python3.6 || true); "
+        "if [ -z \"$PY\" ]; then echo CIS_DEPLOY_NO_PYTHON3; exit 0; fi; "
+        f"\"$PY\" -c \"{_DEPLOY_PY}\" {col_b64} {meta_b64} \"$PY\""
+    )
 # Fixed, non-interpolated POSIX sh script that removes only known scanner artifacts and
 # reports which paths were removed or could not be removed.
 CLEANUP_SCRIPT = (
@@ -430,6 +505,7 @@ class SSHCollector:
         self.secret_key = secret_key
         self.resources = ExitStack()
         self.session = None
+        self._collector_ready = False
 
     def __enter__(self):
         return self
@@ -440,6 +516,7 @@ class SSHCollector:
     def disconnect(self):
         self.resources.close()
         self.session = None
+        self._collector_ready = False
 
     def credential_file(self, name):
         if not IDENT.fullmatch(name):
@@ -661,6 +738,24 @@ class SSHCollector:
             raise TransportFailure("CLEANUP_PERMISSION_DENIED")
         return {"ok": True, "removed": removed, "already_clean": not removed}
 
+    def ensure_collector(self):
+        if self._collector_ready:
+            return
+        asset_id = self.asset.get("collector_id", self.asset["id"])
+        output, _ = self._run_shell_command(_build_deploy_script(asset_id), timeout=20)
+        text = output.decode("utf-8", "ignore")
+        if "CIS_DEPLOY_OK" in text:
+            self._collector_ready = True
+            return
+        # ForceCommand-locked accounts intercept shell commands directly into the preinstalled collector.
+        if '"status":"error"' in text or "REQUEST_SIZE_INVALID" in text:
+            self._collector_ready = True
+            return
+        if "CIS_DEPLOY_NO_PYTHON3" in text:
+            raise TransportFailure("TARGET_PYTHON3_MISSING")
+        priv_mode = self.asset.get("privilege_mode", "none")
+        raise TransportFailure("PRIVILEGE_ESCALATION_FAILED" if priv_mode != "none" else "COLLECTOR_DEPLOY_FAILED")
+
     def request(self, probe, canceled):
         # Send one probe over a fixed SSH command, optionally through a separately verified
         # bastion and optional root privilege escalation (sudo / su).
@@ -679,6 +774,10 @@ class SSHCollector:
                 except paramiko.SSHException as exc:
                     raise TransportFailure("BASTION_FORWARD_DENIED") from exc
             self.session = self.connect(self.asset, sock=route)
+        if canceled():
+            raise TransportFailure("RUN_CANCELED")
+        if not self._collector_ready:
+            self.ensure_collector()
         if canceled():
             raise TransportFailure("RUN_CANCELED")
         ttl = probe["timeout_seconds"]
@@ -711,6 +810,7 @@ class SSHCollector:
                         channel.sendall(payload_line.encode("utf-8"))
                     channel.shutdown_write()
                     output = bytearray()
+                    err_output = bytearray()
                     while True:
                         if canceled():
                             raise TransportFailure("RUN_CANCELED")
@@ -718,6 +818,8 @@ class SSHCollector:
                             output.extend(channel.recv(32768))
                             if len(output) > MAX_MESSAGE:
                                 raise TransportFailure("COLLECTOR_RESPONSE_LIMIT")
+                        elif channel.recv_stderr_ready():
+                            err_output.extend(channel.recv_stderr(8192)[:4096])
                         elif channel.exit_status_ready() or channel.closed:
                             break
                         elif time.monotonic() >= deadline:
@@ -727,6 +829,9 @@ class SSHCollector:
         except (EOFError, OSError, paramiko.SSHException) as exc:
             raise TransportFailure("SSH_CHANNEL_INTERRUPTED", retry=True) from exc
         if not output:
+            err_text = bytes(err_output).decode("utf-8", "ignore").lower() if priv_mode != "su" else ""
+            if "command not found" in err_text or "no such file" in err_text:
+                raise TransportFailure("COLLECTOR_NOT_INSTALLED")
             raise TransportFailure("PRIVILEGE_ESCALATION_FAILED" if priv_mode != "none" else "COLLECTOR_NO_RESPONSE")
         try:
             if priv_mode == "su":
