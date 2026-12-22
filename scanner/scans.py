@@ -20,6 +20,7 @@ SAFE_FIELDS = {
     "matching_loaded_rule", "mount_exists", "options", "fstype", "package_states",
     "package_policy_satisfied", "component", "flag_present", "flag_value", "config_source",
     "key", "context_id", "effective_value", "UnitFileState", "ActiveState",
+    "check", "compliant", "non_compliant_count", "total_checked", "detail",
 }
 SAFE_TEXT = re.compile(r"[A-Za-z0-9_.:,\[\]-]{0,160}")
 SECRET = re.compile(r"pass(?:word|phrase)|secret|token=|bearer|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10}", re.I)

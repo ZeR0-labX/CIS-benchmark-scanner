@@ -374,7 +374,326 @@ def dispatch(request, config):
         if set(fields) != {"UnitFileState", "ActiveState"}:
             raise CollectionError("SYSTEMD_OUTPUT_INVALID")
         return outcome("ok", [fields])
+    if name == "docker.cis_check":
+        return docker_cis_check(params, timeout)
     raise CollectionError("OPERATION_UNSUPPORTED")
+
+
+def _safe_detail(text):
+    clean = re.sub(r"[^A-Za-z0-9_.:,\[\]-]", "_", str(text or "ok"))
+    return clean[:120] or "ok"
+
+
+def _docker_result(check, compliant, detail="ok", non_compliant=0, total=1):
+    return outcome("ok", [{
+        "check": check,
+        "compliant": bool(compliant),
+        "non_compliant_count": int(non_compliant),
+        "total_checked": int(total),
+        "detail": _safe_detail(detail),
+    }])
+
+
+def _read_daemon_json():
+    path = Path("/etc/docker/daemon.json")
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dockerd_cmdline():
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip() != "dockerd":
+                continue
+            raw = (entry / "cmdline").read_bytes()
+            return [a for a in raw.decode("utf-8", errors="ignore").split("\0") if a]
+        except OSError:
+            continue
+    return []
+
+
+def _docker_info(timeout):
+    raw = read_command("docker", ["info", "--format", "{{json .}}"], timeout)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise CollectionError("DOCKER_INFO_INVALID")
+    return data
+
+
+def _running_containers(timeout):
+    ids = [line.strip() for line in read_command("docker", ["ps", "-q"], timeout).splitlines() if line.strip()]
+    if not ids:
+        return []
+    raw = read_command("docker", ["inspect", *ids[:100]], timeout)
+    data = json.loads(raw)
+    return data if isinstance(data, list) else []
+
+
+def _flag_value(argv, name):
+    prefix = "--" + name
+    for i, arg in enumerate(argv):
+        if arg.startswith(prefix + "="):
+            return arg.partition("=")[2]
+        if arg == prefix:
+            return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else "true"
+    return None
+
+
+def docker_cis_check(params, timeout):
+    check = params.get("check", "")
+    if not isinstance(check, str) or not re.fullmatch(r"[a-z0-9._-]{3,64}", check):
+        raise CollectionError("CHECK_NOT_ALLOWED")
+
+    if check == "host.separate_docker_partition":
+        mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines()
+        targets = {line.split()[1] for line in mounts if len(line.split()) >= 2}
+        ok = "/var/lib/docker" in targets
+        return _docker_result(check, ok, "dedicated_mount" if ok else "root_or_shared_partition", 0 if ok else 1, 1)
+
+    if check == "host.docker_group_members":
+        import grp
+        try:
+            members = [m for m in grp.getgrnam("docker").gr_mem if m != "root"]
+        except KeyError:
+            members = []
+        ok = not members
+        return _docker_result(check, ok, "empty" if ok else "members:" + ",".join(members[:8]), len(members), 1)
+
+    if check == "image.content_trust":
+        val = os.environ.get("DOCKER_CONTENT_TRUST", "")
+        if val != "1":
+            for env_file in (Path("/etc/environment"), Path("/etc/profile")):
+                if env_file.is_file() and re.search(r"DOCKER_CONTENT_TRUST\s*=\s*1\b", env_file.read_text(encoding="utf-8", errors="ignore")):
+                    val = "1"
+                    break
+        ok = val == "1"
+        return _docker_result(check, ok, "enabled" if ok else "disabled", 0 if ok else 1, 1)
+
+    if check.startswith("daemon."):
+        cfg = _read_daemon_json()
+        argv = _dockerd_cmdline()
+        if check == "daemon.icc_disabled":
+            ok = cfg.get("icc") is False or _flag_value(argv, "icc") == "false"
+            return _docker_result(check, ok, "icc_false" if ok else "icc_default_or_true", 0 if ok else 1, 1)
+        if check == "daemon.logging_level":
+            lvl = _flag_value(argv, "log-level") or cfg.get("log-level") or "info"
+            ok = str(lvl).lower() == "info"
+            return _docker_result(check, ok, f"log_level:{lvl}", 0 if ok else 1, 1)
+        if check == "daemon.iptables_enabled":
+            ok = cfg.get("iptables") is not False and _flag_value(argv, "iptables") != "false"
+            return _docker_result(check, ok, "iptables_enabled" if ok else "iptables_disabled", 0 if ok else 1, 1)
+        if check == "daemon.tls_configured":
+            hosts = cfg.get("hosts") if isinstance(cfg.get("hosts"), list) else []
+            tcp = any("tcp://" in str(h) for h in hosts) or any("tcp://" in a for a in argv)
+            if not tcp:
+                return outcome("not_applicable")
+            ok = ((cfg.get("tlsverify") is True or _flag_value(argv, "tlsverify") is not None)
+                  and bool(cfg.get("tlscacert") or _flag_value(argv, "tlscacert"))
+                  and bool(cfg.get("tlscert") or _flag_value(argv, "tlscert"))
+                  and bool(cfg.get("tlskey") or _flag_value(argv, "tlskey")))
+            return _docker_result(check, ok, "tls_verified" if ok else "tcp_without_tlsverify", 0 if ok else 1, 1)
+        if check == "daemon.default_ulimit":
+            ok = bool(cfg.get("default-ulimits")) or _flag_value(argv, "default-ulimit") is not None
+            return _docker_result(check, ok, "configured" if ok else "not_configured", 0 if ok else 1, 1)
+        if check == "daemon.default_cgroup":
+            parent = _flag_value(argv, "cgroup-parent") or cfg.get("cgroup-parent")
+            ok = not parent
+            return _docker_result(check, ok, "default_cgroup" if ok else f"custom:{parent}", 0 if ok else 1, 1)
+        if check == "daemon.base_device_size":
+            opts = cfg.get("storage-opts") if isinstance(cfg.get("storage-opts"), list) else []
+            changed = any("dm.basesize" in str(o) for o in opts) or any("dm.basesize" in a for a in argv)
+            ok = not changed
+            return _docker_result(check, ok, "default_size" if ok else "basesize_modified", 0 if ok else 1, 1)
+        if check == "daemon.userland_proxy_disabled":
+            ok = cfg.get("userland-proxy") is False or _flag_value(argv, "userland-proxy") == "false"
+            return _docker_result(check, ok, "disabled" if ok else "enabled", 0 if ok else 1, 1)
+        if check == "daemon.no_new_privileges":
+            ok = cfg.get("no-new-privileges") is True or _flag_value(argv, "no-new-privileges") in {"true", "1"}
+            return _docker_result(check, ok, "enabled" if ok else "disabled", 0 if ok else 1, 1)
+
+        info = _docker_info(timeout)
+        sec_opts = " ".join(str(x) for x in (info.get("SecurityOptions") or []))
+        if check == "daemon.no_insecure_registries":
+            cidrs = (info.get("RegistryConfig") or {}).get("InsecureRegistryCIDRs") or []
+            bad = [c for c in cidrs if c not in {"127.0.0.0/8", "::1/128"}]
+            bad.extend(cfg.get("insecure-registries") or [])
+            ok = not bad
+            return _docker_result(check, ok, "none" if ok else f"insecure:{len(bad)}", len(bad), 1)
+        if check == "daemon.not_aufs":
+            drv = str(info.get("Driver") or "unknown")
+            ok = drv.lower() != "aufs"
+            return _docker_result(check, ok, f"driver:{drv}", 0 if ok else 1, 1)
+        if check == "daemon.userns_remap":
+            ok = "userns" in sec_opts.lower() or bool(cfg.get("userns-remap"))
+            return _docker_result(check, ok, "userns_enabled" if ok else "userns_disabled", 0 if ok else 1, 1)
+        if check == "daemon.rootless_or_userns":
+            ok = "rootless" in sec_opts.lower() or "userns" in sec_opts.lower() or bool(cfg.get("userns-remap"))
+            return _docker_result(check, ok, "rootless_or_userns" if ok else "root_daemon", 0 if ok else 1, 1)
+        if check == "daemon.authz_plugins":
+            plugins = (info.get("Plugins") or {}).get("Authorization") or cfg.get("authorization-plugins") or []
+            ok = bool(plugins)
+            return _docker_result(check, ok, f"plugins:{len(plugins)}", 0 if ok else 1, 1)
+        if check == "daemon.centralized_logging":
+            drv = str(info.get("LoggingDriver") or cfg.get("log-driver") or "json-file")
+            ok = drv not in {"", "none", "json-file"}
+            return _docker_result(check, ok, f"log_driver:{drv}", 0 if ok else 1, 1)
+        if check == "daemon.live_restore":
+            ok = bool(info.get("LiveRestoreEnabled")) or cfg.get("live-restore") is True
+            return _docker_result(check, ok, "enabled" if ok else "disabled", 0 if ok else 1, 1)
+        if check == "daemon.seccomp_profile":
+            ok = "seccomp" in sec_opts.lower() and str(cfg.get("seccomp-profile") or "") != "unconfined"
+            return _docker_result(check, ok, "seccomp_active" if ok else "seccomp_disabled", 0 if ok else 1, 1)
+        if check == "daemon.experimental_disabled":
+            ok = not bool(info.get("ExperimentalBuild")) and cfg.get("experimental") is not True
+            return _docker_result(check, ok, "disabled" if ok else "experimental_enabled", 0 if ok else 1, 1)
+        raise CollectionError("CHECK_NOT_ALLOWED")
+
+    if check.startswith("container.") or check in {"image.container_non_root", "image.healthcheck"}:
+        containers = _running_containers(timeout)
+        if not containers:
+            return outcome("not_applicable")
+        sensitive = {"/", "/boot", "/dev", "/etc", "/lib", "/proc", "/sys", "/usr"}
+        bad = []
+        for c in containers:
+            name = str(c.get("Name") or c.get("Id", "")[:12]).lstrip("/")
+            hc = c.get("HostConfig") or {}
+            cfg = c.get("Config") or {}
+            ns = c.get("NetworkSettings") or {}
+            mounts = c.get("Mounts") or []
+            sec = [str(s) for s in (hc.get("SecurityOpt") or [])]
+            compliant = True
+            if check == "image.container_non_root":
+                user = str(cfg.get("User") or "").strip()
+                compliant = bool(user) and user not in {"0", "root"} and not user.startswith(("0:", "root:"))
+            elif check == "image.healthcheck":
+                compliant = bool(cfg.get("Healthcheck"))
+            elif check == "container.apparmor":
+                prof = str(c.get("AppArmorProfile") or "")
+                compliant = bool(prof) and prof != "unconfined"
+            elif check == "container.selinux":
+                compliant = any("label=" in s for s in sec)
+            elif check == "container.capabilities":
+                compliant = not bool(hc.get("CapAdd"))
+            elif check == "container.not_privileged":
+                compliant = hc.get("Privileged") is not True
+            elif check == "container.no_sensitive_mounts":
+                compliant = not any(str(m.get("Source") or "").rstrip("/") in sensitive or str(m.get("Source") or "") == "/" for m in mounts)
+            elif check == "container.no_privileged_ports":
+                ports = ns.get("Ports") or {}
+                compliant = True
+                for binds in ports.values():
+                    for b in (binds or []):
+                        hp = str(b.get("HostPort") or "")
+                        if hp.isdigit() and int(hp) < 1024:
+                            compliant = False
+            elif check == "container.no_host_network":
+                compliant = str(hc.get("NetworkMode") or "") != "host"
+            elif check == "container.memory_limit":
+                compliant = int(hc.get("Memory") or 0) > 0
+            elif check == "container.cpu_priority":
+                compliant = (int(hc.get("CpuShares") or 0) not in {0, 1024}
+                             or int(hc.get("NanoCpus") or 0) > 0 or int(hc.get("CpuQuota") or 0) > 0)
+            elif check == "container.readonly_rootfs":
+                compliant = hc.get("ReadonlyRootfs") is True
+            elif check == "container.bind_specific_ip":
+                ports = ns.get("Ports") or {}
+                compliant = True
+                for binds in ports.values():
+                    for b in (binds or []):
+                        if str(b.get("HostIp") or "") in {"", "0.0.0.0", "::"}:
+                            compliant = False
+            elif check == "container.restart_policy":
+                rp = hc.get("RestartPolicy") or {}
+                rname = str(rp.get("Name") or "")
+                compliant = rname != "always" and (rname != "on-failure" or int(rp.get("MaximumRetryCount") or 0) <= 5)
+            elif check == "container.no_host_pid":
+                compliant = str(hc.get("PidMode") or "") != "host"
+            elif check == "container.no_host_ipc":
+                compliant = str(hc.get("IpcMode") or "") != "host"
+            elif check == "container.no_host_devices":
+                compliant = not bool(hc.get("Devices"))
+            elif check == "container.no_shared_mount_prop":
+                compliant = not any(str(m.get("Propagation") or "") == "shared" for m in mounts)
+            elif check == "container.no_host_uts":
+                compliant = str(hc.get("UTSMode") or "") != "host"
+            elif check == "container.seccomp_enabled":
+                compliant = not any("seccomp:unconfined" in s or "seccomp=unconfined" in s for s in sec)
+            elif check == "container.cgroup_default":
+                compliant = not bool(hc.get("CgroupParent"))
+            elif check == "container.no_new_privileges":
+                compliant = any("no-new-privileges" in s and not s.endswith("false") for s in sec)
+            elif check == "container.health_status":
+                health = (c.get("State") or {}).get("Health") or {}
+                compliant = str(health.get("Status") or "") == "healthy"
+            elif check == "container.pids_limit":
+                pl = hc.get("PidsLimit")
+                compliant = isinstance(pl, int) and pl > 0
+            elif check == "container.no_default_bridge":
+                nets = ns.get("Networks") or {}
+                compliant = str(hc.get("NetworkMode") or "") != "default" and "bridge" not in nets
+            elif check == "container.no_host_userns":
+                compliant = str(hc.get("UsernsMode") or "") != "host"
+            elif check == "container.no_docker_sock_mount":
+                compliant = not any(str(m.get("Source") or "").endswith("docker.sock") for m in mounts)
+            else:
+                raise CollectionError("CHECK_NOT_ALLOWED")
+            if not compliant:
+                bad.append(name)
+        ok = not bad
+        detail = "all_compliant" if ok else "failed:" + ",".join(bad[:6])
+        return _docker_result(check, ok, detail, len(bad), len(containers))
+
+    if check == "ops.image_sprawl":
+        all_imgs = {x.strip() for x in read_command("docker", ["images", "-q"], timeout).splitlines() if x.strip()}
+        used_imgs = {x.strip() for x in read_command("docker", ["ps", "-a", "--format", "{{.Image}}"], timeout).splitlines() if x.strip()}
+        unused = max(0, len(all_imgs) - len(used_imgs))
+        ok = unused <= 10
+        return _docker_result(check, ok, f"total:{len(all_imgs)},unused:{unused}", unused, len(all_imgs) or 1)
+
+    if check == "ops.container_sprawl":
+        exited = [x.strip() for x in read_command("docker", ["ps", "-a", "--filter", "status=exited", "-q"], timeout).splitlines() if x.strip()]
+        ok = len(exited) <= 25
+        return _docker_result(check, ok, f"stopped:{len(exited)}", len(exited), len(exited) or 1)
+
+    if check.startswith("swarm."):
+        info = _docker_info(timeout)
+        swarm = info.get("Swarm") or {}
+        state = str(swarm.get("LocalNodeState") or "inactive").lower()
+        if check == "swarm.not_enabled":
+            ok = state == "inactive"
+            return _docker_result(check, ok, f"swarm_state:{state}", 0 if ok else 1, 1)
+        if state != "active":
+            return outcome("not_applicable")
+        if check == "swarm.manager_count":
+            managers = int(swarm.get("Managers") or 0)
+            ok = managers >= 1 and managers <= 7 and managers % 2 == 1
+            return _docker_result(check, ok, f"managers:{managers}", 0 if ok else 1, 1)
+        if check == "swarm.bind_specific_addr":
+            addr = str(swarm.get("NodeAddr") or "")
+            ok = bool(addr) and addr not in {"0.0.0.0", "::"}
+            return _docker_result(check, ok, f"node_addr:{addr or 'empty'}", 0 if ok else 1, 1)
+        if check == "swarm.overlay_encrypted":
+            net_ids = [x.strip() for x in read_command("docker", ["network", "ls", "--filter", "driver=overlay", "-q"], timeout).splitlines() if x.strip()]
+            if not net_ids:
+                return outcome("not_applicable")
+            nets = json.loads(read_command("docker", ["network", "inspect", *net_ids[:50]], timeout))
+            bad = [n.get("Name", "") for n in nets if str((n.get("Options") or {}).get("encrypted", "")).lower() != "true"]
+            ok = not bad
+            return _docker_result(check, ok, "all_encrypted" if ok else "unencrypted:" + ",".join(bad[:6]), len(bad), len(nets))
+        if check == "swarm.autolock_enabled":
+            spec = ((swarm.get("Cluster") or {}).get("Spec") or {}).get("EncryptionConfig") or {}
+            ok = spec.get("AutoLockManagers") is True
+            return _docker_result(check, ok, "autolock_on" if ok else "autolock_off", 0 if ok else 1, 1)
+        raise CollectionError("CHECK_NOT_ALLOWED")
+
+    raise CollectionError("CHECK_NOT_ALLOWED")
 
 
 def main():

@@ -24,7 +24,7 @@ SEVERITIES = {"critical", "high", "medium", "low", "info", "unrated"}
 OPERATIONS = {
     "linux.stat_metadata", "linux.audit_path_watch", "linux.mountinfo",
     "debian.installed_packages", "linux.component_flag", "linux.sshd_effective_setting",
-    "linux.systemd_unit_state", "linux.sysctl_read",
+    "linux.systemd_unit_state", "linux.sysctl_read", "docker.cis_check",
 }
 OPERATOR_TYPES = {
     "equals", "in", "mode_subset", "contains", "flag_absent", "csv_contains",
