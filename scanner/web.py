@@ -414,6 +414,7 @@ def create_app(config=None):
         denom = stat.get("pass",0) + stat.get("fail",0)
         return jsonify(dict(row, targets=tasks, coverage=stat, severities=severities,
                             planned=planned, recorded=recorded, preflight=snapshot["preflight"],
+                            compatibility_mode=snapshot.get("request", {}).get("compatibility_mode", "strict"),
                             incomplete=row["state"] != "completed", automatic_pass_rate=(stat.get("pass",0)/denom if denom else None)))
 
     @app.get("/api/v1/scans/<run>/results")

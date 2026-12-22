@@ -483,7 +483,11 @@ function scanPayload() {
     if (!grouped.has(node.dataset.pack)) grouped.set(node.dataset.pack, []);
     grouped.get(node.dataset.pack).push(node.value);
   }
-  return {targets, packs:[...grouped].map(([digest, profiles]) => ({digest, profiles}))};
+  return {
+    targets,
+    packs: [...grouped].map(([digest, profiles]) => ({digest, profiles})),
+    compatibility_mode: byId("compatibility-mode").value || "strict",
+  };
 }
 function resetPreflight() {
   view.preflight = null;
@@ -563,6 +567,7 @@ async function findings() {
   byId("select-filter").hidden = !roles("admin","auditor");
   const demo = scan.preflight.some(row => row.target.startsWith("demo-"));
   byId("run-summary").textContent = labels[scan.state] + " · 已记录 " + scan.recorded + "/" + scan.planned
+    + (scan.compatibility_mode === "compatible" ? " · 兼容模式" : "")
     + (scan.incomplete ? " · 覆盖不完整" : "") + (demo ? " · 模拟资产" : "")
     + (scan.automatic_pass_rate === null ? "" : " · 自动检查通过率 " + (scan.automatic_pass_rate*100).toFixed(1) + "%");
   byId("cancel-run").hidden = !roles("admin","operator") || !["queued","running"].includes(scan.state);
@@ -751,7 +756,12 @@ byId("scan-form").addEventListener("submit", event => {
     byId("preflight").hidden = false;
     byId("start-scan").disabled = preview.targets === 0;
     const rows = [el("p", "可执行目标 " + preview.targets + " 个，计划检查 " + preview.checks + " 项。")];
-    for (const entry of preview.matrix) rows.push(el("p", entry.target + " · " + entry.pack + " · " + (entry.compatible ? "可执行" : entry.reason)));
+    for (const entry of preview.matrix) {
+      const statusText = entry.compatible
+        ? (entry.warning ? "可执行（兼容放行：" + entry.warning + "）" : "可执行")
+        : entry.reason;
+      rows.push(el("p", entry.target + " · " + entry.pack + " · " + statusText));
+    }
     byId("preflight-output").replaceChildren(...rows);
   });
 });

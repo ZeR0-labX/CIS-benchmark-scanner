@@ -378,30 +378,39 @@ def cleanup_target(asset, directory, secret_key=None):
         return collector.cleanup()
 
 
-def compatible(asset, manifest, profiles):
-    # Check the enrolled platform version and roles against the selected benchmark and
-    # profiles.
+def compatibility_check(asset, manifest, profiles, mode="strict"):
+    # Check platform/role requirements (always enforced) and version/architecture criteria
+    # (enforced in strict mode, downgraded to a warning in compatible mode).
+    if mode not in {"strict", "compatible"}:
+        raise ValueError("COMPATIBILITY_MODE_INVALID")
     product = manifest["product"]
     info = asset["products"].get(product)
     if not info:
-        return "PRODUCT_MISMATCH"
+        return "PRODUCT_MISMATCH", None
     criteria = manifest.get("compatibility", {})
     if not {p["context"] for p in profiles} <= set(info["roles"]):
-        return "PROFILE_ROLE_MISMATCH"
+        return "PROFILE_ROLE_MISMATCH", None
     if any(p["context"] == "swarm_enabled" for p in profiles) and not asset.get("swarm_id"):
-        return "SWARM_ID_REQUIRED"
+        return "SWARM_ID_REQUIRED", None
+    if product == "kubernetes" and any(p["context"] == "control_plane" for p in profiles) and not asset.get("cluster_id"):
+        return "CLUSTER_ID_REQUIRED", None
     version = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.\d+.*)?", info["version"])
     minor = ".".join(version.groups()) if version else None
-    if product == "kubernetes":
-        if minor not in criteria.get("minor_versions", []):
-            return "KUBERNETES_VERSION_MISMATCH"
-        if any(p["context"] == "control_plane" for p in profiles) and not asset.get("cluster_id"):
-            return "CLUSTER_ID_REQUIRED"
-    if product == "docker" and (not version or tuple(map(int, version.groups())) < (26, 1)):
-        return "DOCKER_VERSION_MISMATCH"
-    if product == "ubuntu" and (minor != "22.04" or asset.get("architecture") != "x86_64"):
-        return "UBUNTU_VERSION_OR_ARCH_MISMATCH"
-    return None
+    mismatch = None
+    if product == "kubernetes" and minor not in criteria.get("minor_versions", []):
+        mismatch = "KUBERNETES_VERSION_MISMATCH"
+    elif product == "docker" and (not version or tuple(map(int, version.groups())) < (26, 1)):
+        mismatch = "DOCKER_VERSION_MISMATCH"
+    elif product == "ubuntu" and (minor != "22.04" or asset.get("architecture") != "x86_64"):
+        mismatch = "UBUNTU_VERSION_OR_ARCH_MISMATCH"
+    if mismatch:
+        return (None, mismatch) if mode == "compatible" else (mismatch, None)
+    return None, None
+
+
+def compatible(asset, manifest, profiles):
+    error, _ = compatibility_check(asset, manifest, profiles, mode="strict")
+    return error
 
 
 class TransportFailure(Exception):

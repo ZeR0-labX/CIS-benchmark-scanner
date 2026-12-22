@@ -407,6 +407,43 @@ class ScannerFlow(unittest.TestCase):
         self.assertEqual(deleted.status_code, 200)
         self.assertNotIn("web-docker-01", inventory(self.config, db=self.db))
 
+        # 6. Legacy Docker 18.03: blocked in strict mode, allowed with warning in compatible mode
+        legacy_payload = {
+            **payload,
+            "id": "legacy-docker-1803",
+            "label": "Legacy Docker 18.03",
+            "products": {"docker": {"version": "18.03.1", "roles": ["linux"]}},
+        }
+        self.assertEqual(self.post("/assets", legacy_payload).status_code, 201)
+        strict_pf = self.post("/scans/preflight", {
+            "targets": ["legacy-docker-1803"],
+            "packs": [{"digest": self.checksum, "profiles": ["linux-l1"]}],
+            "compatibility_mode": "strict",
+        })
+        self.assertEqual(strict_pf.status_code, 200)
+        self.assertEqual(strict_pf.json["targets"], 0)
+        self.assertEqual(strict_pf.json["matrix"][0]["reason"], "DOCKER_VERSION_MISMATCH")
+
+        compat_pf = self.post("/scans/preflight", {
+            "targets": ["legacy-docker-1803"],
+            "packs": [{"digest": self.checksum, "profiles": ["linux-l1"]}],
+            "compatibility_mode": "compatible",
+        })
+        self.assertEqual(compat_pf.status_code, 200)
+        self.assertEqual(compat_pf.json["targets"], 1)
+        self.assertEqual(compat_pf.json["checks"], 78)
+        self.assertTrue(compat_pf.json["matrix"][0]["compatible"])
+        self.assertEqual(compat_pf.json["matrix"][0]["warning"], "DOCKER_VERSION_MISMATCH")
+
+        compat_run = self.post("/scans", {
+            "targets": ["legacy-docker-1803"],
+            "packs": [{"digest": self.checksum, "profiles": ["linux-l1"]}],
+            "compatibility_mode": "compatible",
+        }, {"Idempotency-Key": "legacy-compat-run"})
+        self.assertEqual(compat_run.status_code, 202, compat_run.json)
+        status = self.client.get("/api/v1/scans/" + compat_run.json["scan_id"]).json
+        self.assertEqual(status["compatibility_mode"], "compatible")
+
 
 if __name__ == "__main__":
     unittest.main()

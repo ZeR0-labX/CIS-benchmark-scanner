@@ -67,7 +67,16 @@
           <fieldset class="panel"><legend>资产</legend><div id="asset-options"></div></fieldset>
           <fieldset class="panel"><legend>规则包与 Profile</legend><div id="profile-options"></div></fieldset>
         </div>
-        <div class="toolbar"><button type="submit">预检</button><button id="start-scan" class="primary" type="button" disabled>启动扫描</button></div>
+        <div class="toolbar">
+          <label>规则集适配
+            <select id="compatibility-mode" name="compatibility_mode">
+              <option value="strict">严格模式（校验精确版本与架构）</option>
+              <option value="compatible">兼容模式（允许旧版/跨版本放行并标记告警）</option>
+            </select>
+          </label>
+          <button type="submit">预检</button>
+          <button id="start-scan" class="primary" type="button" disabled>启动扫描</button>
+        </div>
       </form>
       <section id="preflight" class="panel" hidden><h2>预检结果</h2><div id="preflight-output"></div></section>
     </section>

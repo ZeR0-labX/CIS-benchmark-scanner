@@ -9,7 +9,7 @@ import time
 
 from .db import digest, encode, now, uid
 from .packs import SEVERITIES, expand
-from .targets import SSHCollector, TransportFailure, compatible, demo_observation, inventory
+from .targets import SSHCollector, TransportFailure, compatibility_check, demo_observation, inventory
 
 
 TERMINAL = {"completed", "partial", "failed", "canceled"}
@@ -116,6 +116,9 @@ def make_plan(db, config, payload):
     # severity selections.
     target_ids = payload.get("targets", [])
     selections = payload.get("packs", [])
+    compatibility_mode = payload.get("compatibility_mode", "strict")
+    if compatibility_mode not in {"strict", "compatible"}:
+        raise ValueError("COMPATIBILITY_MODE_INVALID")
     if (not isinstance(target_ids, list) or not all(isinstance(x, str) for x in target_ids)
             or not 1 <= len(target_ids) <= 100
             or len(set(target_ids)) != len(target_ids) or not isinstance(selections, list)
@@ -151,9 +154,12 @@ def make_plan(db, config, payload):
             manifest = content["manifest"]
             for target_id in target_ids:
                 asset = assets[target_id]
-                error = compatible(asset, manifest, [content["profiles"][profile] for profile in profiles])
+                error, warning = compatibility_check(
+                    asset, manifest, [content["profiles"][profile] for profile in profiles], mode=compatibility_mode,
+                )
                 matrix.append({"pack": manifest["id"], "target": target_id, "compatible": not error,
-                               "reason": error, "selected_rules": len(chosen) if not error else 0,
+                               "reason": error, "warning": warning, "compatibility_mode": compatibility_mode,
+                               "selected_rules": len(chosen) if not error else 0,
                                "severity_policy_digest": severity_digest})
                 if error:
                     continue
