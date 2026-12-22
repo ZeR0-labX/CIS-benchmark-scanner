@@ -21,6 +21,7 @@ SAFE_FIELDS = {
     "package_policy_satisfied", "component", "flag_present", "flag_value", "config_source",
     "key", "context_id", "effective_value", "UnitFileState", "ActiveState",
     "check", "compliant", "non_compliant_count", "total_checked", "detail",
+    "command", "output",
 }
 SAFE_TEXT = re.compile(r"[A-Za-z0-9_.:,\[\]-]{0,160}")
 SECRET = re.compile(r"pass(?:word|phrase)|secret|token=|bearer|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10}", re.I)
@@ -74,14 +75,43 @@ def assertion_ok(actual, operator, wanted):
     raise ValueError("unknown assertion")
 
 
+def _sanitize_command_text(value):
+    if not isinstance(value, str):
+        raise ValueError("evidence rejected")
+    cleaned = "".join(ch for ch in value if ch in {"\n", "\t"} or ord(ch) >= 32)[:1600]
+    if SECRET.search(cleaned):
+        cleaned = SECRET.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _project_rows(observation, visible):
+    rows = []
+    for record in observation.get("observed") or []:
+        if not isinstance(record, dict):
+            continue
+        row = {}
+        for key, value in record.items():
+            if key not in visible:
+                continue
+            if key in {"command", "output"}:
+                row[key] = _sanitize_command_text(value)
+            else:
+                row[key] = project_value(value)
+        if row:
+            rows.append(row)
+    return rows
+
+
 def assess(probe, observation):
     # Keep missing evidence, proven absence, and assertion failure distinct in the reported
     # verdict.
     status = observation["status"]
     if status == "not_applicable":
-        return "not_applicable", "APPLICABILITY_CONDITION_FALSE", None
+        meta = _project_rows(observation, {"command", "output", "check", "detail"}) or None
+        return "not_applicable", "APPLICABILITY_CONDITION_FALSE", meta
     if status == "proven_absent":
-        return probe["if_proven_absent"], "OBJECT_PROVEN_ABSENT", None
+        meta = _project_rows(observation, {"command", "output", "check", "detail"}) or None
+        return probe["if_proven_absent"], "OBJECT_PROVEN_ABSENT", meta
     if status != "ok":
         reason = observation.get("reason")
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z_]{1,60}", reason):
@@ -90,9 +120,8 @@ def assess(probe, observation):
     try:
         checks = probe["assert"]["all"]
         expected_fields = {check["field"] for check in checks}
-        visible = (set(probe["evidence_fields"]) | expected_fields) & SAFE_FIELDS
-        rows = [{key: project_value(value) for key, value in record.items() if key in visible}
-                for record in observation["observed"]]
+        visible = (set(probe["evidence_fields"]) | expected_fields | {"command", "output"}) & SAFE_FIELDS
+        rows = _project_rows(observation, visible)
         if not rows or any(expected_fields - record.keys() for record in rows):
             return "collection_error", "REQUIRED_EVIDENCE_MISSING", None
         passed = all(assertion_ok(row[a["field"]], a["op"], a["value"]) for row in rows for a in checks)

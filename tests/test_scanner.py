@@ -468,12 +468,19 @@ class ScannerFlow(unittest.TestCase):
         self.assertIn("CIS_DEPLOY_NO_PYTHON3", script)
         self.assertLess(len(script), 32000)
 
-        # Verify docker.cis_check observation passes assess() evidence allowlist
-        from scanner.collector import _docker_result
+        # Verify docker.cis_check observation passes assess() evidence allowlist including command/output
+        from scanner.collector import _docker_na, _docker_result
         _, v12 = document_pack((self.pack_folder / "cis-docker-v1.2.0.zip").read_bytes())
         probe = v12["rules"]["2.5"]["implementation"]["probe"]
-        self.assertEqual(assess(probe, _docker_result("daemon.not_aufs", True, "driver:overlay2"))[0], "pass")
+        verdict, _, ev = assess(probe, _docker_result("daemon.not_aufs", True, "driver:overlay2", 0, 1,
+                                                      "docker info --format '{{.Driver}}'", "Storage Driver: overlay2"))
+        self.assertEqual(verdict, "pass")
+        self.assertEqual(ev[0]["command"], "docker info --format '{{.Driver}}'")
+        self.assertEqual(ev[0]["output"], "Storage Driver: overlay2")
         self.assertEqual(assess(probe, _docker_result("daemon.not_aufs", False, "driver:aufs", 1, 1))[0], "fail")
+        na_v, _, na_ev = assess(probe, _docker_na("daemon.tls_configured", "ps -ef | grep dockerd", "No tcp:// listener"))
+        self.assertEqual(na_v, "not_applicable")
+        self.assertEqual(na_ev[0]["output"], "No tcp:// listener")
 
         asset = {"id": "192.168.110.149", "privilege_mode": "sudo"}
         collector = SSHCollector(asset, self.config["credentials"], secret_key=self.config["key"])

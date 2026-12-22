@@ -667,9 +667,27 @@ async function detail(id) {
   const details = [
     el("p", r.target_id + " · " + data.source.filename + " · 印刷页 " + src.printed_page + " · Audit PDF 页 " + src.audit_pdf_page),
     el("p", data.rule.audit.description_excerpt || data.rule.audit.criteria),
-    el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:r.evidence}, null, 2)),
-    el("h2", "整改建议"), el("p", data.rule.remediation.recommendation_zh),
   ];
+  const cmdRows = Array.isArray(r.evidence) ? r.evidence.filter(item => item && (item.command || item.output)) : [];
+  if (cmdRows.length) {
+    const blocks = cmdRows.map(item =>
+      (item.command ? "$ " + item.command + "\n" : "") + (item.output || "(无输出)")
+    ).join("\n\n---\n\n");
+    details.push(el("h2", "执行命令与实际输出"), el("pre", blocks));
+  }
+  const cleanEvidence = Array.isArray(r.evidence)
+    ? r.evidence.map(item => {
+        if (!item || typeof item !== "object") return item;
+        const copy = {...item};
+        delete copy.command;
+        delete copy.output;
+        return copy;
+      })
+    : r.evidence;
+  details.push(
+    el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:cleanEvidence}, null, 2)),
+    el("h2", "整改建议"), el("p", data.rule.remediation.recommendation_zh),
+  );
   if (data.rule.remediation.source_excerpt) details.push(el("p", data.rule.remediation.source_excerpt));
   if (data.history.length) {
     const history = el("details");
