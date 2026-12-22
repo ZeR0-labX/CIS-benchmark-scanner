@@ -89,6 +89,10 @@ class ScannerFlow(unittest.TestCase):
         self.assertEqual(compatibility_check(asset_1809, v12["manifest"], profiles_v12, mode="strict"), (None, None))
         self.assertEqual(compatibility_check(asset_1803, v12["manifest"], profiles_v12, mode="strict"), ("DOCKER_VERSION_MISMATCH", None))
         self.assertEqual(compatibility_check(asset_1803, v12["manifest"], profiles_v12, mode="compatible"), (None, "DOCKER_VERSION_MISMATCH"))
+        # Verify scope_key does not raise KeyError on swarm-scoped rules when asset has no swarm_id
+        from scanner.scans import scope_key
+        no_swarm_asset = {"id": "host-1803", "host_id": "host-1803", "products": {"docker": {"version": "18.03.1", "roles": ["linux"]}}}
+        self.assertIn("host-1803", scope_key(no_swarm_asset, v12["rules"]["7.1"], "docker"))
 
     def test_automatic_review_batch_and_inheritance(self):
         first = self.start("first")

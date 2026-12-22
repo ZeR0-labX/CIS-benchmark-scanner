@@ -103,9 +103,9 @@ def assess(probe, observation):
 def scope_key(asset, rule, product):
     scope = rule["scope"]
     if scope == "swarm":
-        return encode(["v1", product, "swarm", asset["swarm_id"]])
+        return encode(["v1", product, "swarm", asset.get("swarm_id") or asset.get("host_id", asset["id"])])
     if scope in {"cluster_or_control_plane", "cluster_or_resource"}:
-        return encode(["v1", product, "cluster", asset["cluster_id"]])
+        return encode(["v1", product, "cluster", asset.get("cluster_id") or asset.get("host_id", asset["id"])])
     if product == "docker":
         return encode(["v1", product, "daemon", asset.get("host_id", asset["id"]), asset["id"]])
     return encode(["v1", product, "host", asset["id"]])
