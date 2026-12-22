@@ -255,6 +255,21 @@ def create_app(config=None):
             db.audit(conn, g.user, "asset.cleanup", {"asset": asset_id, "removed": result["removed"]})
         return jsonify(result)
 
+    def _target_versions_label(manifest):
+        product = manifest.get("product")
+        compat = manifest.get("compatibility") or {}
+        if product == "docker":
+            min_ver = str(compat.get("engine_version_minimum_document") or "26.1")
+            if min_ver == "18.09":
+                return "适用 Docker ≥ 18.09（兼容模式可扫 18.03 等旧版）"
+            return f"适用 Docker ≥ {min_ver}（兼容模式可扫更低版本）"
+        if product == "kubernetes":
+            minors = compat.get("minor_versions") or []
+            return "适用 Kubernetes " + (" / ".join(minors) if minors else "集群")
+        if product == "ubuntu":
+            return "适用 Ubuntu 22.04 LTS (x86_64)"
+        return ""
+
     @app.get("/api/v1/rule-packs")
     @user_required()
     def packs():
@@ -266,7 +281,8 @@ def create_app(config=None):
             if not content:
                 continue
             m = content["manifest"]
-            output.append(dict(row, id=m["id"], title=m["target"], version=m["benchmark_version"],
+            output.append(dict(row, id=m["id"], product=m["product"], title=m["target"], version=m["benchmark_version"],
+                               compatibility=m.get("compatibility", {}), target_versions=_target_versions_label(m),
                                counts=m["rule_counts"], profiles=list(content["profiles"].values())))
         return jsonify(output)
 

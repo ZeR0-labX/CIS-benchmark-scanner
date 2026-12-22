@@ -437,7 +437,9 @@ async function packPage() {
     const card = el("article", undefined, "pack");
     const head = el("div", undefined, "toolbar spread");
     head.append(el("h2", pack.title + " " + pack.version), pill(pack.state));
-    card.append(head, el("p", [pack.counts.total + " 项", pack.counts.probe_defined + " 个探针",
+    card.append(head);
+    if (pack.target_versions) card.append(el("p", pack.target_versions, "muted"));
+    card.append(el("p", [pack.counts.total + " 项", pack.counts.probe_defined + " 个探针",
       pack.counts.pending_adapter + " 项未适配", pack.counts.manual + " 项人工核验"].join(" · ")));
     const profiles = el("p", pack.profiles.map(p => p.id + " " + p.expanded_count).join(" · "));
     card.append(profiles, el("code", pack.digest));
@@ -505,6 +507,7 @@ async function launchPage() {
   for (const pack of packs.filter(p => p.state === "active")) {
     const group = el("div", undefined, "group");
     group.append(el("strong", pack.title + " " + pack.version));
+    if (pack.target_versions) group.append(el("p", pack.target_versions, "muted"));
     for (const p of pack.profiles) choice(group, p.source_label + " · " + p.expanded_count + " 项", "profile", p.id, pack.digest);
     profileBox.append(group);
   }
