@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS assets (
   id TEXT PRIMARY KEY, label TEXT NOT NULL, host_id TEXT NOT NULL,
   host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
   host_key TEXT NOT NULL, auth_type TEXT NOT NULL, secret_enc TEXT NOT NULL,
-  passphrase_enc TEXT, architecture TEXT NOT NULL, cluster_id TEXT, swarm_id TEXT,
+  passphrase_enc TEXT, privilege_mode TEXT NOT NULL DEFAULT 'none',
+  privilege_secret_enc TEXT, architecture TEXT NOT NULL, cluster_id TEXT, swarm_id TEXT,
   collector_id TEXT, products TEXT NOT NULL, created BIGINT NOT NULL, updated BIGINT NOT NULL,
   author TEXT NOT NULL
 );
@@ -211,6 +212,18 @@ class Database:
             for statement in SCHEMA.strip().split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            self._migrate_assets(conn)
+
+    def _migrate_assets(self, conn):
+        if self.postgres:
+            conn.execute("ALTER TABLE assets ADD COLUMN IF NOT EXISTS privilege_mode TEXT NOT NULL DEFAULT 'none'")
+            conn.execute("ALTER TABLE assets ADD COLUMN IF NOT EXISTS privilege_secret_enc TEXT")
+        else:
+            columns = {row["name"] for row in conn.all("PRAGMA table_info(assets)")}
+            if "privilege_mode" not in columns:
+                conn.execute("ALTER TABLE assets ADD COLUMN privilege_mode TEXT NOT NULL DEFAULT 'none'")
+            if "privilege_secret_enc" not in columns:
+                conn.execute("ALTER TABLE assets ADD COLUMN privilege_secret_enc TEXT")
 
     def audit(self, transaction, actor, action, details):
         # Serialize audit writers through the chain head before signing and appending the next

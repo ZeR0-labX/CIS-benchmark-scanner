@@ -323,17 +323,44 @@ class ScannerFlow(unittest.TestCase):
         loaded_after = inventory(self.config, db=self.db)["web-docker-01"]
         self.assertEqual(decrypt_secret(self.db.secret, loaded_after["secret_enc"]), "super-secret-ssh-pass")
 
-        # 3. Switch to SSH private key auth
+        # 3. Switch to SSH private key auth + su root escalation
+        # su without root password must fail
+        su_missing = self.client.patch(
+            "/api/v1/assets/web-docker-01",
+            json={**payload, "auth_type": "key", "secret": priv_pem, "privilege_mode": "su", "privilege_secret": ""},
+            headers=self.headers,
+        )
+        self.assertEqual(su_missing.status_code, 422)
+        self.assertEqual(su_missing.json["error"], "ASSET_PRIVILEGE_SECRET_REQUIRED")
+
         key_update = self.client.patch(
             "/api/v1/assets/web-docker-01",
-            json={**payload, "auth_type": "key", "secret": priv_pem},
+            json={**payload, "auth_type": "key", "secret": priv_pem, "privilege_mode": "su", "privilege_secret": "root-pass-123"},
             headers=self.headers,
         )
         self.assertEqual(key_update.status_code, 200, key_update.json)
         self.assertEqual(key_update.json["auth_type"], "key")
+        self.assertEqual(key_update.json["privilege_mode"], "su")
+        self.assertTrue(key_update.json["has_privilege_secret"])
+        self.assertNotIn("privilege_secret", key_update.json)
+        self.assertNotIn("privilege_secret_enc", key_update.json)
         loaded_key = inventory(self.config, db=self.db)["web-docker-01"]
         parsed_pkey = load_private_key(decrypt_secret(self.db.secret, loaded_key["secret_enc"]))
         self.assertIsInstance(parsed_pkey, paramiko.Ed25519Key)
+        self.assertEqual(decrypt_secret(self.db.secret, loaded_key["privilege_secret_enc"]), "root-pass-123")
+
+        # 3b. Switch to sudo mode with password, then passwordless sudo
+        sudo_update = self.client.patch(
+            "/api/v1/assets/web-docker-01",
+            json={**payload, "auth_type": "key", "secret": "", "privilege_mode": "sudo", "privilege_secret": "sudo-pass-456"},
+            headers=self.headers,
+        )
+        self.assertEqual(sudo_update.status_code, 200, sudo_update.json)
+        self.assertEqual(sudo_update.json["privilege_mode"], "sudo")
+        self.assertEqual(
+            decrypt_secret(self.db.secret, inventory(self.config, db=self.db)["web-docker-01"]["privilege_secret_enc"]),
+            "sudo-pass-456",
+        )
 
         # 4. Delete Web-managed asset
         deleted = self.client.delete("/api/v1/assets/web-docker-01", headers=self.headers)

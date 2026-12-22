@@ -38,11 +38,14 @@ def _row_to_asset(row):
         "host_key": row["host_key"],
         "auth_type": row["auth_type"],
         "secret_enc": row["secret_enc"],
+        "privilege_mode": row.get("privilege_mode") or "none",
         "architecture": row["architecture"],
         "products": json.loads(row["products"]),
     }
     if row.get("passphrase_enc"):
         asset["passphrase_enc"] = row["passphrase_enc"]
+    if row.get("privilege_secret_enc"):
+        asset["privilege_secret_enc"] = row["privilege_secret_enc"]
     if row.get("cluster_id"):
         asset["cluster_id"] = row["cluster_id"]
     if row.get("swarm_id"):
@@ -94,9 +97,14 @@ def asset_view(asset):
     # Expose only non-secret asset metadata to HTTP callers.
     fields = (
         "id", "label", "mode", "source", "host", "port", "username", "host_key",
-        "auth_type", "architecture", "host_id", "cluster_id", "swarm_id", "collector_id", "products",
+        "auth_type", "privilege_mode", "architecture", "host_id", "cluster_id",
+        "swarm_id", "collector_id", "products",
     )
-    return {k: asset[k] for k in fields if k in asset}
+    view = {k: asset[k] for k in fields if k in asset}
+    if asset.get("mode") == "ssh":
+        view["privilege_mode"] = asset.get("privilege_mode", "none")
+        view["has_privilege_secret"] = bool(asset.get("privilege_secret_enc"))
+    return view
 
 
 def parse_host_key(text):
@@ -209,6 +217,28 @@ def validate_asset_payload(payload, secret_key, existing=None):
             load_private_key(raw_secret, raw_passphrase or None)
             passphrase_enc = encrypt_secret(secret_key, raw_passphrase) if raw_passphrase else None
         secret_enc = encrypt_secret(secret_key, raw_secret)
+    privilege_mode = payload.get("privilege_mode") or "none"
+    if privilege_mode not in {"none", "sudo", "su"}:
+        raise ValueError("ASSET_PRIVILEGE_MODE_INVALID")
+    raw_priv_secret = payload.get("privilege_secret")
+    if privilege_mode == "none":
+        privilege_secret_enc = None
+    elif raw_priv_secret is None or raw_priv_secret == "":
+        if privilege_mode == "su":
+            if existing and existing.get("privilege_mode") == "su" and existing.get("privilege_secret_enc"):
+                privilege_secret_enc = existing["privilege_secret_enc"]
+            else:
+                raise ValueError("ASSET_PRIVILEGE_SECRET_REQUIRED")
+        else:
+            if (existing and existing.get("privilege_mode") == "sudo"
+                    and payload.get("clear_privilege_secret") is not True):
+                privilege_secret_enc = existing.get("privilege_secret_enc")
+            else:
+                privilege_secret_enc = None
+    else:
+        if not isinstance(raw_priv_secret, str) or len(raw_priv_secret) > 512:
+            raise ValueError("ASSET_SECRET_INVALID")
+        privilege_secret_enc = encrypt_secret(secret_key, raw_priv_secret)
     architecture = payload.get("architecture") or "x86_64"
     if architecture not in {"x86_64", "aarch64"}:
         raise ValueError("ASSET_ARCH_INVALID")
@@ -246,6 +276,8 @@ def validate_asset_payload(payload, secret_key, existing=None):
         "auth_type": auth_type,
         "secret_enc": secret_enc,
         "passphrase_enc": passphrase_enc,
+        "privilege_mode": privilege_mode,
+        "privilege_secret_enc": privilege_secret_enc,
         "architecture": architecture,
         "cluster_id": optional["cluster_id"],
         "swarm_id": optional["swarm_id"],
@@ -273,25 +305,30 @@ def upsert_asset(db, config, payload, actor, existing_id=None):
         if existing:
             conn.execute(
                 """UPDATE assets SET label=?,host_id=?,host=?,port=?,username=?,host_key=?,auth_type=?,
-                   secret_enc=?,passphrase_enc=?,architecture=?,cluster_id=?,swarm_id=?,collector_id=?,
-                   products=?,updated=?,author=? WHERE id=?""",
+                   secret_enc=?,passphrase_enc=?,privilege_mode=?,privilege_secret_enc=?,architecture=?,
+                   cluster_id=?,swarm_id=?,collector_id=?,products=?,updated=?,author=? WHERE id=?""",
                 (record["label"], record["host_id"], record["host"], record["port"], record["username"],
                  record["host_key"], record["auth_type"], record["secret_enc"], record["passphrase_enc"],
-                 record["architecture"], record["cluster_id"], record["swarm_id"], record["collector_id"],
+                 record["privilege_mode"], record["privilege_secret_enc"], record["architecture"],
+                 record["cluster_id"], record["swarm_id"], record["collector_id"],
                  encode(record["products"]), timestamp, actor, record["id"]),
             )
-            db.audit(conn, actor, "asset.update", {"asset": record["id"], "host": record["host"], "auth_type": record["auth_type"]})
+            db.audit(conn, actor, "asset.update", {"asset": record["id"], "host": record["host"],
+                                                   "auth_type": record["auth_type"], "privilege_mode": record["privilege_mode"]})
         else:
             conn.execute(
                 """INSERT INTO assets(id,label,host_id,host,port,username,host_key,auth_type,secret_enc,
-                   passphrase_enc,architecture,cluster_id,swarm_id,collector_id,products,created,updated,author)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   passphrase_enc,privilege_mode,privilege_secret_enc,architecture,cluster_id,swarm_id,
+                   collector_id,products,created,updated,author)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (record["id"], record["label"], record["host_id"], record["host"], record["port"],
                  record["username"], record["host_key"], record["auth_type"], record["secret_enc"],
-                 record["passphrase_enc"], record["architecture"], record["cluster_id"], record["swarm_id"],
+                 record["passphrase_enc"], record["privilege_mode"], record["privilege_secret_enc"],
+                 record["architecture"], record["cluster_id"], record["swarm_id"],
                  record["collector_id"], encode(record["products"]), timestamp, timestamp, actor),
             )
-            db.audit(conn, actor, "asset.create", {"asset": record["id"], "host": record["host"], "auth_type": record["auth_type"]})
+            db.audit(conn, actor, "asset.create", {"asset": record["id"], "host": record["host"],
+                                                   "auth_type": record["auth_type"], "privilege_mode": record["privilege_mode"]})
         saved = conn.one("SELECT * FROM assets WHERE id=?", (record["id"],))
     return asset_view(_row_to_asset(saved))
 
@@ -307,8 +344,10 @@ def delete_asset(db, asset_id, actor):
 
 def test_ssh_connection(asset, directory, secret_key=None):
     with SSHCollector(asset, directory, secret_key=secret_key) as collector:
-        collector.connect(asset)
-    return {"ok": True}
+        collector.session = collector.connect(asset)
+        if asset.get("privilege_mode", "none") in {"sudo", "su"}:
+            collector.verify_privilege()
+    return {"ok": True, "privilege_mode": asset.get("privilege_mode", "none")}
 
 
 def compatible(asset, manifest, profiles):
@@ -421,9 +460,109 @@ class SSHCollector:
             raise TransportFailure("SSH_HANDSHAKE_FAILED") from exc
         return client
 
+    def _privilege_secret(self):
+        enc = self.asset.get("privilege_secret_enc")
+        if not enc:
+            return None
+        if not self.secret_key:
+            raise TransportFailure("CREDENTIAL_UNAVAILABLE")
+        try:
+            return decrypt_secret(self.secret_key, enc)
+        except ValueError as exc:
+            raise TransportFailure("CREDENTIAL_UNAVAILABLE") from exc
+
+    def _wait_channel(self, channel, deadline, canceled):
+        wait = min(0.08, max(0.0, deadline - time.monotonic()))
+        if canceled():
+            raise TransportFailure("RUN_CANCELED")
+        try:
+            select.select([channel], [], [], wait)
+        except (OSError, ValueError):
+            time.sleep(wait)
+
+    def _run_su_command(self, transport, command, stdin_line, deadline, canceled):
+        priv_secret = self._privilege_secret()
+        if not priv_secret:
+            raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+        with transport.open_session(timeout=5) as channel:
+            channel.settimeout(5)
+            channel.get_pty(term="dumb", width=256, height=24)
+            channel.exec_command(f"stty -echo 2>/dev/null; exec su -c '{command}' root")
+            prompt_deadline = min(deadline, time.monotonic() + 2.5)
+            preamble = bytearray()
+            while time.monotonic() < prompt_deadline:
+                if channel.recv_ready():
+                    preamble.extend(channel.recv(4096))
+                    if b":" in preamble or b"\xef\xbc\x9a" in preamble:
+                        break
+                elif channel.exit_status_ready() or channel.closed:
+                    break
+                else:
+                    self._wait_channel(channel, prompt_deadline, canceled)
+            channel.sendall((priv_secret + "\n").encode("utf-8"))
+            if stdin_line is not None:
+                auth_wait = min(deadline, time.monotonic() + 0.35)
+                while time.monotonic() < auth_wait and not (channel.exit_status_ready() or channel.closed):
+                    self._wait_channel(channel, auth_wait, canceled)
+                if not (channel.exit_status_ready() or channel.closed):
+                    channel.sendall(stdin_line.encode("utf-8"))
+            output = bytearray()
+            while True:
+                if canceled():
+                    raise TransportFailure("RUN_CANCELED")
+                if channel.recv_ready():
+                    output.extend(channel.recv(32768))
+                    if len(output) > MAX_MESSAGE:
+                        raise TransportFailure("COLLECTOR_RESPONSE_LIMIT")
+                elif channel.exit_status_ready() or channel.closed:
+                    break
+                elif time.monotonic() >= deadline:
+                    raise TransportFailure("PROBE_TIMEOUT")
+                else:
+                    self._wait_channel(channel, deadline, canceled)
+            status = channel.recv_exit_status() if channel.exit_status_ready() else 1
+            return bytes(output), status
+
+    def verify_privilege(self):
+        import paramiko
+        mode = self.asset.get("privilege_mode", "none")
+        transport = self.session.get_transport()
+        deadline = time.monotonic() + 8
+        try:
+            if mode == "su":
+                output, status = self._run_su_command(transport, "id -u", None, deadline, lambda: False)
+                if status != 0 or "0" not in {line.strip() for line in output.decode("utf-8", "ignore").splitlines()}:
+                    raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+                return
+            if mode == "sudo":
+                priv_secret = self._privilege_secret()
+                with transport.open_session(timeout=5) as channel:
+                    channel.settimeout(5)
+                    if priv_secret:
+                        channel.exec_command("sudo -k -S -p '' id -u")
+                        channel.sendall((priv_secret + "\n").encode("utf-8"))
+                    else:
+                        channel.exec_command("sudo -n id -u")
+                    channel.shutdown_write()
+                    output = bytearray()
+                    while True:
+                        if channel.recv_ready():
+                            output.extend(channel.recv(4096))
+                        elif channel.exit_status_ready() or channel.closed:
+                            break
+                        elif time.monotonic() >= deadline:
+                            raise TransportFailure("PROBE_TIMEOUT")
+                        else:
+                            self._wait_channel(channel, deadline, lambda: False)
+                    status = channel.recv_exit_status() if channel.exit_status_ready() else 1
+                    if status != 0 or output.decode("utf-8", "ignore").strip() != "0":
+                        raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+        except (EOFError, OSError, paramiko.SSHException) as exc:
+            raise TransportFailure("PRIVILEGE_ESCALATION_FAILED") from exc
+
     def request(self, probe, canceled):
         # Send one probe over a fixed SSH command, optionally through a separately verified
-        # bastion.
+        # bastion and optional root privilege escalation (sudo / su).
         import paramiko
         if self.session is None:
             bastion = self.asset.get("bastion")
@@ -442,47 +581,68 @@ class SSHCollector:
         if canceled():
             raise TransportFailure("RUN_CANCELED")
         ttl = probe["timeout_seconds"]
+        priv_mode = self.asset.get("privilege_mode", "none")
+        request = {"asset_id": self.asset.get("collector_id", self.asset["id"]),
+                   "operation": probe["operation"], "parameters": probe["parameters"],
+                   "timeout_seconds": ttl, "expires": int(time.time()) + ttl + 4,
+                   "optional_paths": probe["if_proven_absent"] == "not_applicable"}
+        payload_line = encode(request) + "\n"
+        deadline = time.monotonic() + ttl + 4
         try:
             transport = self.session.get_transport()
-            with transport.open_session(timeout=5) as channel:
-                channel.settimeout(5)
-                channel.exec_command("cis-read-only-collector")
-                request = {"asset_id": self.asset.get("collector_id", self.asset["id"]),
-                           "operation": probe["operation"], "parameters": probe["parameters"],
-                           "timeout_seconds": ttl, "expires": int(time.time()) + ttl + 4,
-                           "optional_paths": probe["if_proven_absent"] == "not_applicable"}
-                channel.sendall((encode(request) + "\n").encode())
-                channel.shutdown_write()
-                deadline = time.monotonic() + ttl + 4
-                output = bytearray()
-                while True:
-                    if canceled():
-                        raise TransportFailure("RUN_CANCELED")
-                    if channel.recv_ready():
-                        output.extend(channel.recv(32768))
-                        if len(output) > MAX_MESSAGE:
-                            raise TransportFailure("COLLECTOR_RESPONSE_LIMIT")
-                    elif channel.exit_status_ready() or channel.closed:
-                        break
-                    elif time.monotonic() >= deadline:
-                        raise TransportFailure("PROBE_TIMEOUT")
+            if priv_mode == "su":
+                output, status = self._run_su_command(transport, "cis-read-only-collector", payload_line, deadline, canceled)
+                if status != 0 and not output:
+                    raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+            else:
+                with transport.open_session(timeout=5) as channel:
+                    channel.settimeout(5)
+                    if priv_mode == "sudo":
+                        priv_secret = self._privilege_secret()
+                        if priv_secret:
+                            channel.exec_command("sudo -k -S -p '' cis-read-only-collector")
+                            channel.sendall((priv_secret + "\n" + payload_line).encode("utf-8"))
+                        else:
+                            channel.exec_command("sudo -n cis-read-only-collector")
+                            channel.sendall(payload_line.encode("utf-8"))
                     else:
-                        wait = min(0.08, max(0.0, deadline - time.monotonic()))
-                        try:
-                            select.select([channel], [], [], wait)
-                        except (OSError, ValueError):
-                            time.sleep(wait)
+                        channel.exec_command("cis-read-only-collector")
+                        channel.sendall(payload_line.encode("utf-8"))
+                    channel.shutdown_write()
+                    output = bytearray()
+                    while True:
+                        if canceled():
+                            raise TransportFailure("RUN_CANCELED")
+                        if channel.recv_ready():
+                            output.extend(channel.recv(32768))
+                            if len(output) > MAX_MESSAGE:
+                                raise TransportFailure("COLLECTOR_RESPONSE_LIMIT")
+                        elif channel.exit_status_ready() or channel.closed:
+                            break
+                        elif time.monotonic() >= deadline:
+                            raise TransportFailure("PROBE_TIMEOUT")
+                        else:
+                            self._wait_channel(channel, deadline, canceled)
         except (EOFError, OSError, paramiko.SSHException) as exc:
             raise TransportFailure("SSH_CHANNEL_INTERRUPTED", retry=True) from exc
         if not output:
-            raise TransportFailure("COLLECTOR_NO_RESPONSE")
+            raise TransportFailure("PRIVILEGE_ESCALATION_FAILED" if priv_mode != "none" else "COLLECTOR_NO_RESPONSE")
         try:
-            obj = json.loads(output)
+            if priv_mode == "su":
+                lines = [line.strip() for line in bytes(output).decode("utf-8", "ignore").splitlines()
+                         if line.strip().startswith("{")]
+                if not lines:
+                    raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+                obj = json.loads(lines[-1])
+            else:
+                obj = json.loads(output)
             if obj["status"] not in {"ok", "proven_absent", "error", "not_applicable"}:
                 raise ValueError
             if not isinstance(obj["observed"], list) or len(obj["observed"]) > 150:
                 raise ValueError
             return obj
+        except TransportFailure:
+            raise
         except (ValueError, KeyError, TypeError) as exc:
             raise TransportFailure("COLLECTOR_PROTOCOL_INVALID") from exc
 

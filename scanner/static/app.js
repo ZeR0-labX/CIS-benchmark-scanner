@@ -15,6 +15,7 @@ const labels = {
   manual_pass:"人工符合", manual_fail:"人工不符合", manual_na:"人工不适用", clear:"撤销当前复核",
   pending:"待复核",
   web:"Web 维护", file:"配置文件", demo:"模拟资产", password:"SSH 密码", key:"SSH 私钥",
+  none:"不切换（直接以登录用户执行）", sudo:"sudo 切换 root", su:"su root 切换 root",
 };
 const severityKeys = ["critical","high","medium","low","info","unrated"];
 const reviewChoices = ["confirmed","false_positive","risk_request","manual_pass","manual_fail","manual_na","clear"];
@@ -32,6 +33,8 @@ const errors = {
   ASSET_ALREADY_EXISTS:"该资产 ID 已存在", ASSET_MANAGED_BY_FILE:"该资产由 deploy/assets.json 文件维护，无法在页面覆盖",
   SSH_AUTH_FAILED:"SSH 认证失败，请检查用户名、密码或私钥", SSH_UNREACHABLE:"无法连接到目标 SSH 端口",
   HOST_KEY_CHANGED:"目标主机公钥与已登记公钥不一致", HOST_KEY_UNKNOWN:"目标主机公钥无效",
+  ASSET_PRIVILEGE_MODE_INVALID:"切换 root 方式无效", ASSET_PRIVILEGE_SECRET_REQUIRED:"使用 su root 时必须填写 root 密码",
+  PRIVILEGE_ESCALATION_FAILED:"切换 root 失败，请检查 sudo/root 密码或权限配置",
 };
 
 function el(tag, text, className) {
@@ -255,6 +258,35 @@ function openAssetModal(existing = null) {
   }
   authSelect.addEventListener("change", toggleAuth);
   toggleAuth();
+  const privSelect = el("select");
+  privSelect.name = "privilege_mode";
+  selectOptions(privSelect, ["none", "sudo", "su"]);
+  privSelect.value = existing ? (existing.privilege_mode || "none") : "none";
+  const privPassInput = el("input");
+  privPassInput.type = "password"; privPassInput.autocomplete = "new-password";
+  const privPassWrap = field("切换 Root 密码", privPassInput);
+  const privPassLabel = privPassWrap.firstChild;
+  const privHint = el("span", "", "muted");
+  function togglePriv() {
+    const mode = privSelect.value;
+    privPassWrap.hidden = mode === "none";
+    privHint.hidden = mode === "none";
+    if (mode === "sudo") {
+      privPassLabel.textContent = "sudo 密码（免密 sudo 可留空）";
+      privPassInput.placeholder = existing && existing.has_privilege_secret ? "留空则保持原 sudo 密码不变" : "填写当前 SSH 用户的 sudo 密码（免密留空）";
+      privPassInput.required = false;
+      privHint.textContent = "填写密码时使用 sudo -k -S 切换 root；留空时使用免密 sudo -n。";
+    } else if (mode === "su") {
+      privPassLabel.textContent = "root 密码";
+      privPassInput.placeholder = existing && existing.privilege_mode === "su" && existing.has_privilege_secret ? "留空则保持原 root 密码不变" : "输入目标机 root 用户密码";
+      privPassInput.required = !(existing && existing.privilege_mode === "su" && existing.has_privilege_secret);
+      privHint.textContent = "使用 su root 切换到 root 用户并执行只读采集器。若直接用 root 登录，此处选“不切换”即可。";
+    } else {
+      privPassInput.required = false;
+    }
+  }
+  privSelect.addEventListener("change", togglePriv);
+  togglePriv();
   const prodSpecs = [
     { key: "docker", name: "Docker", defaultVer: "28.0.0", roles: ["linux", "swarm_enabled"] },
     { key: "ubuntu", name: "Ubuntu", defaultVer: "22.04.5", roles: ["server", "workstation"] },
@@ -297,7 +329,8 @@ function openAssetModal(existing = null) {
   clusterInput.value = existing ? (existing.cluster_id || "") : "";
   extraGrid.append(field("Swarm ID（可选）", swarmInput), field("Cluster ID（可选）", clusterInput));
   const submitBtn = el("button", existing ? "保存修改" : "保存资产", "primary");
-  form.append(grid, hostKeyWrap, field("认证方式", authSelect), passWrap, keyWrap, prodBox, extraGrid, submitBtn);
+  form.append(grid, hostKeyWrap, field("认证方式", authSelect), passWrap, keyWrap,
+    field("切换 Root 方式", privSelect), privPassWrap, privHint, prodBox, extraGrid, submitBtn);
   form.addEventListener("submit", event => {
     event.preventDefault();
     run(async () => {
@@ -317,6 +350,8 @@ function openAssetModal(existing = null) {
         auth_type: authSelect.value,
         secret: authSelect.value === "password" ? passInput.value : keyInput.value,
         passphrase: authSelect.value === "key" ? passphraseInput.value : null,
+        privilege_mode: privSelect.value,
+        privilege_secret: privSelect.value === "none" ? null : privPassInput.value,
         architecture: archSelect.value,
         swarm_id: swarmInput.value.trim() || null,
         cluster_id: clusterInput.value.trim() || null,
@@ -345,7 +380,10 @@ async function assetsPage() {
     const head = el("div", undefined, "toolbar spread");
     const badges = el("div", undefined, "toolbar");
     badges.append(pill(asset.source || asset.mode));
-    if (asset.mode === "ssh") badges.append(pill(asset.auth_type || "key"));
+    if (asset.mode === "ssh") {
+      badges.append(pill(asset.auth_type || "key"));
+      if (asset.privilege_mode && asset.privilege_mode !== "none") badges.append(pill(asset.privilege_mode));
+    }
     head.append(el("h2", asset.label || asset.id), badges);
     const meta = asset.mode === "ssh"
       ? `${asset.id} · ${asset.username}@${asset.host}:${asset.port || 22}`
