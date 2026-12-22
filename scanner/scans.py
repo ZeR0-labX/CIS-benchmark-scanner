@@ -116,7 +116,8 @@ def assess(probe, observation):
         reason = observation.get("reason")
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z_]{1,60}", reason):
             reason = "COLLECTION_ERROR"
-        return "collection_error", reason, None
+        meta = _project_rows(observation, {"command", "output", "check", "detail"}) or None
+        return "collection_error", reason, meta
     try:
         checks = probe["assert"]["all"]
         expected_fields = {check["field"] for check in checks}

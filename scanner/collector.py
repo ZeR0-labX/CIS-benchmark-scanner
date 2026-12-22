@@ -44,20 +44,30 @@ TRUSTED_BIN = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
 
 
 class CollectionError(Exception):
-    pass
+    def __init__(self, code, command="", output=""):
+        super().__init__(code)
+        self.code = code
+        self.command = command
+        self.output = output
 
 
-def read_command(binary, args, timeout):
+def read_command(binary, args, timeout, extra_env=None):
     # Run a fixed binary with a bounded output buffer and deadline. Terminate its process
     # group on failure.
     executable = next((Path(directory, binary) for directory in TRUSTED_BIN
                        if Path(directory, binary).is_file()), None)
+    cmd_str = " ".join([binary, *args])
     if executable is None:
-        raise CollectionError("CAPABILITY_MISSING")
+        raise CollectionError("CAPABILITY_MISSING", cmd_str, f"Binary '{binary}' not found in {':'.join(TRUSTED_BIN)}")
     expires = time.monotonic() + timeout
+    env = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"}
+    if os.environ.get("DOCKER_HOST"):
+        env["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
+    if extra_env:
+        env.update(extra_env)
     process = subprocess.Popen(
         [str(executable), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin"},
+        stderr=subprocess.PIPE, env=env,
         start_new_session=True,
     )
     try:
@@ -67,15 +77,18 @@ def read_command(binary, args, timeout):
             while True:
                 remaining = expires - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
-                    raise CollectionError("PROBE_TIMEOUT")
+                    raise CollectionError("PROBE_TIMEOUT", cmd_str, f"Command timed out after {timeout}s")
                 data = os.read(process.stdout.fileno(), 65536)
                 if not data:
                     break
                 output.extend(data)
                 if len(output) > MAX_COMMAND_OUTPUT:
-                    raise CollectionError("PROBE_OUTPUT_LIMIT")
-        if process.wait(timeout=max(0.01, expires - time.monotonic())) != 0:
-            raise CollectionError("PROBE_READ_FAILED")
+                    raise CollectionError("PROBE_OUTPUT_LIMIT", cmd_str, "Command output exceeded limit")
+        rc = process.wait(timeout=max(0.01, expires - time.monotonic()))
+        if rc != 0:
+            err_bytes = process.stderr.read(4096) if process.stderr else b""
+            err_text = err_bytes.decode("utf-8", errors="ignore").strip() or f"exit code {rc}"
+            raise CollectionError("PROBE_READ_FAILED", cmd_str, err_text)
         return bytes(output).decode("utf-8")
     except BaseException:
         if process.poll() is None:
@@ -90,6 +103,8 @@ def read_command(binary, args, timeout):
         raise
     finally:
         process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
 
 
 def policy_path(config, locator):
@@ -827,7 +842,8 @@ def main():
             raise CollectionError("ASSET_ID_MISMATCH")
         response = dispatch(request, config)
     except CollectionError as exc:
-        response = outcome("error", reason=str(exc))
+        rows = [{"command": exc.command[:300], "output": exc.output[:1200]}] if (exc.command or exc.output) else ()
+        response = outcome("error", rows=rows, reason=exc.code)
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
         reason = "PERMISSION_DENIED" if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM} else "COLLECTION_ERROR"
         response = outcome("error", reason=reason)
