@@ -16,7 +16,7 @@ def settings():
         "inventory": Path(os.getenv("CIS_INVENTORY", str(ROOT / "deploy" / "assets.json"))),
         "severity_file": Path(os.getenv("CIS_SEVERITY_FILE", str(ROOT / "deploy" / "severity.json"))),
         "credentials": Path(os.getenv("CIS_CREDENTIALS", str(ROOT / "deploy" / "credentials"))),
-        "packs": Path(os.getenv("CIS_PACKS", str(ROOT / "CIS 规则集" / "导入压缩包"))),
+        "packs": Path(os.getenv("CIS_PACKS", str(ROOT / "packs"))),
         "demo": os.getenv("CIS_DEMO") == "1",
         "secure_cookie": os.getenv("CIS_SECURE_COOKIE") == "1",
         "clamav": os.getenv("CIS_CLAMAV", ""),

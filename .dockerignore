@@ -5,7 +5,6 @@
 !scanner/**
 scanner/**/__pycache__/
 scanner/**/*.pyc
-!CIS 规则集/
-!CIS 规则集/导入压缩包/
-!CIS 规则集/导入压缩包/*.zip
+!packs/
+!packs/*.zip
 

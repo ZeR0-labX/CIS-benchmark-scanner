@@ -9,7 +9,7 @@ RUN groupadd --gid 10001 scanner \
  && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin scanner
 # Ship application code and vetted seed archives without deployment credentials.
 COPY scanner ./scanner
-COPY ["CIS 规则集/导入压缩包/", "/opt/cis/packs/"]
+COPY packs/ /opt/cis/packs/
 ENV CIS_PACKS=/opt/cis/packs
 # Run the web service and worker as an unprivileged user.
 USER 10001:10001
