@@ -572,9 +572,11 @@ def _docker_info(timeout):
     return data
 
 
-def _running_containers(timeout):
+def _list_containers(timeout, include_all=False):
+    ps_args = ["ps", "--quiet", "--all"] if include_all else ["ps", "-q"]
+    api_path = "/containers/json?all=1" if include_all else "/containers/json"
     try:
-        ids = [line.strip() for line in read_command("docker", ["ps", "-q"], timeout).splitlines() if line.strip()]
+        ids = [line.strip() for line in read_command("docker", ps_args, timeout).splitlines() if line.strip()]
         if not ids:
             return []
         raw = read_command("docker", ["inspect", *ids[:100]], timeout)
@@ -583,7 +585,7 @@ def _running_containers(timeout):
             return data
     except (CollectionError, ValueError):
         pass
-    listed = _docker_api_get("/containers/json", timeout)
+    listed = _docker_api_get(api_path, timeout)
     if not isinstance(listed, list) or not listed:
         return []
     result = []
@@ -595,6 +597,50 @@ def _running_containers(timeout):
         if isinstance(detail, dict):
             result.append(detail)
     return result
+
+
+def _running_containers(timeout):
+    return _list_containers(timeout, include_all=False)
+
+
+def _all_containers(timeout):
+    return _list_containers(timeout, include_all=True)
+
+
+CIS_CONTAINER_COMMANDS = {
+    "image.container_non_root": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: User={{ .Config.User }}'",
+    "image.healthcheck": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Healthcheck={{ .Config.Healthcheck }}'",
+    "container.apparmor": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: AppArmorProfile={{ .AppArmorProfile }}'",
+    "container.selinux": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: SecurityOpt={{ .HostConfig.SecurityOpt }}'",
+    "container.capabilities": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: CapAdd={{ .HostConfig.CapAdd }} CapDrop={{ .HostConfig.CapDrop }}'",
+    "container.not_privileged": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Privileged={{ .HostConfig.Privileged }}'",
+    "container.no_sensitive_mounts": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Volumes={{ .Mounts }}'",
+    "container.no_privileged_ports": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Ports={{ .NetworkSettings.Ports }}'",
+    "container.no_host_network": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: NetworkMode={{ .HostConfig.NetworkMode }}'",
+    "container.memory_limit": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Memory={{ .HostConfig.Memory }}'",
+    "container.cpu_priority": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: CpuShares={{ .HostConfig.CpuShares }}'",
+    "container.readonly_rootfs": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: ReadonlyRootfs={{ .HostConfig.ReadonlyRootfs }}'",
+    "container.bind_specific_ip": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Ports={{ .NetworkSettings.Ports }}'",
+    "container.restart_policy": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: RestartPolicyName={{ .HostConfig.RestartPolicy.Name }} MaximumRetryCount={{ .HostConfig.RestartPolicy.MaximumRetryCount }}'",
+    "container.no_host_pid": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: PidMode={{ .HostConfig.PidMode }}'",
+    "container.no_host_ipc": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: IpcMode={{ .HostConfig.IpcMode }}'",
+    "container.no_host_devices": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Devices={{ .HostConfig.Devices }}'",
+    "container.no_shared_mount_prop": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Propagation={{ range $mnt := .Mounts }}{{ $mnt.Propagation }} {{ end }}'",
+    "container.no_host_uts": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: UTSMode={{ .HostConfig.UTSMode }}'",
+    "container.seccomp_enabled": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: SecurityOpt={{ .HostConfig.SecurityOpt }}'",
+    "container.cgroup_default": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: CgroupParent={{ .HostConfig.CgroupParent }}'",
+    "container.no_new_privileges": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: SecurityOpt={{ .HostConfig.SecurityOpt }}'",
+    "container.health_status": "docker ps --quiet | xargs docker inspect --format '{{ .Id }}: Health={{ .State.Health.Status }}'",
+    "container.pids_limit": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: PidsLimit={{ .HostConfig.PidsLimit }}'",
+    "container.no_default_bridge": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: NetworkMode={{ .HostConfig.NetworkMode }} Networks={{ .NetworkSettings.Networks }}'",
+    "container.no_host_userns": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: UsernsMode={{ .HostConfig.UsernsMode }}'",
+    "container.no_docker_sock_mount": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Volumes={{ .Mounts }}'",
+    "container.default_ulimit": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Ulimits={{ .HostConfig.Ulimits }}'",
+    "escape.dangerous_capabilities": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Privileged={{ .HostConfig.Privileged }} CapAdd={{ .HostConfig.CapAdd }}'",
+    "escape.socket_or_runtime_mount": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Mounts={{ .Mounts }}'",
+    "escape.writable_proc_sys_or_cgroup": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Mounts={{ .Mounts }}'",
+    "escape.host_pid_or_ns_combo": "docker ps --quiet --all | xargs docker inspect --format '{{ .Id }}: Pid={{ .HostConfig.PidMode }} Ipc={{ .HostConfig.IpcMode }} Net={{ .HostConfig.NetworkMode }} Userns={{ .HostConfig.UsernsMode }}'",
+}
 
 
 def _flag_value(argv, name):
@@ -849,10 +895,11 @@ def docker_cis_check(params, timeout):
                               cmd_top, "\n".join(lines[:20]))
 
     if check.startswith("container.") or check in {"image.container_non_root", "image.healthcheck"}:
-        cmd_ct = "docker ps -q | xargs -r docker inspect"
-        containers = _running_containers(timeout)
+        runtime_only = check == "container.health_status"
+        cmd_ct = CIS_CONTAINER_COMMANDS.get(check, "docker ps --quiet --all | xargs docker inspect")
+        containers = _running_containers(timeout) if runtime_only else _all_containers(timeout)
         if not containers:
-            return _docker_na(check, cmd_ct, "(No running containers found)")
+            return _docker_na(check, cmd_ct, "(No running containers found)" if runtime_only else "(No containers found on host)")
         sensitive = {"/", "/boot", "/dev", "/etc", "/lib", "/proc", "/sys", "/usr"}
         bad = []
         observed_lines = []
@@ -990,7 +1037,8 @@ def docker_cis_check(params, timeout):
                 raise CollectionError("CHECK_NOT_ALLOWED")
             if not compliant:
                 bad.append(name)
-            observed_lines.append(f"[{'PASS' if compliant else 'FAIL'}] {name}: {val_desc}")
+            cstate = str((c.get("State") or {}).get("Status") or "unknown")
+            observed_lines.append(f"[{'PASS' if compliant else 'FAIL'}] {name} ({cstate}): {val_desc}")
         ok = not bad
         detail = "all_compliant" if ok else "failed:" + ",".join(bad[:6])
         return _docker_result(check, ok, detail, len(bad), len(containers), cmd_ct, "\n".join(observed_lines[:20]))
@@ -1075,10 +1123,10 @@ def docker_cis_check(params, timeout):
             out = f"Docker ServerVersion: {docker_ver or 'unknown'}\n{runc_line}\nMatched escape CVEs: {', '.join(cves) if cves else 'none'}"
             return _docker_result(check, ok, "no_known_escape_cve" if ok else "cve:" + ",".join(cves), len(cves), 1, cmd_ver, out)
 
-        cmd_ct = "docker ps -q | xargs -r docker inspect"
-        containers = _running_containers(timeout)
+        cmd_ct = CIS_CONTAINER_COMMANDS.get(check, "docker ps --quiet --all | xargs docker inspect")
+        containers = _all_containers(timeout)
         if not containers:
-            return _docker_na(check, cmd_ct, "(No running containers found)")
+            return _docker_na(check, cmd_ct, "(No containers found on host)")
         danger_caps = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SYS_RAWIO", "BPF", "PERFMON"}
         sock_markers = ("docker.sock", "containerd.sock", "dockershim.sock", "crio.sock")
         rw_sensitive = {"/", "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/var/spool/cron", "/sys/fs/cgroup", "/var/lib/docker", "/var/lib/containerd"}
@@ -1132,7 +1180,8 @@ def docker_cis_check(params, timeout):
                 raise CollectionError("CHECK_NOT_ALLOWED")
             if not compliant:
                 bad.append(name)
-            lines.append(f"[{'PASS' if compliant else 'FAIL'}] {name}: {note}")
+            cstate = str((c.get("State") or {}).get("Status") or "unknown")
+            lines.append(f"[{'PASS' if compliant else 'FAIL'}] {name} ({cstate}): {note}")
         ok = not bad
         return _docker_result(check, ok, "no_escape_risk" if ok else "risk:" + ",".join(bad[:6]), len(bad), len(containers),
                               cmd_ct, "\n".join(lines[:20]))
