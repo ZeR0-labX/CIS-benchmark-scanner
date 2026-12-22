@@ -35,6 +35,10 @@ const errors = {
   HOST_KEY_CHANGED:"目标主机公钥与已登记公钥不一致", HOST_KEY_UNKNOWN:"目标主机公钥无效",
   ASSET_PRIVILEGE_MODE_INVALID:"切换 root 方式无效", ASSET_PRIVILEGE_SECRET_REQUIRED:"使用 su root 时必须填写 root 密码",
   PRIVILEGE_ESCALATION_FAILED:"切换 root 失败，请检查 sudo/root 密码或权限配置",
+  CLEANUP_BLOCKED_BY_FORCE_COMMAND:"目标账号受 sshd ForceCommand 限制，无法通过 SSH 执行清理，请以 root 登录目标机手动删除 /opt/cis-scanner 和 /etc/cis-scanner",
+  CLEANUP_PERMISSION_DENIED:"权限不足，部分扫描文件未能删除；请配置 root 登录或 sudo/su root 提权后重试",
+  CLEANUP_FAILED:"目标机清理失败，请检查 SSH 权限或目标机环境",
+  CLEANUP_UNSUPPORTED_FOR_DEMO:"模拟资产无需清理",
 };
 
 function el(tag, text, className) {
@@ -369,6 +373,15 @@ function openAssetModal(existing = null) {
   });
   modal(existing ? "编辑资产 · " + existing.id : "新增扫描资产", form);
 }
+function cleanupTarget(assetId) {
+  const msg = "确定清理目标机 " + assetId + " 上的扫描残留文件？\n\n将删除：/opt/cis-scanner、/etc/cis-scanner、/usr/bin/cis-read-only-collector、/usr/local/bin/cis-read-only-collector、/etc/sudoers.d/cis-scanner、/etc/ssh/sshd_config.d/cis-scan.conf。\n（清理后若需再次扫描，需重新部署采集器。）";
+  if (!window.confirm(msg)) return;
+  return post("/assets/" + encodeURIComponent(assetId) + "/cleanup").then(res => {
+    notice(res.already_clean
+      ? "目标机 " + assetId + " 已无残留扫描文件。"
+      : "已清理 " + assetId + " 残留文件：" + res.removed.join("、"));
+  });
+}
 async function assetsPage() {
   const assets = await api("/assets");
   const canManage = roles("admin", "operator");
@@ -398,6 +411,7 @@ async function assetsPage() {
         await post("/assets/" + encodeURIComponent(asset.id) + "/test");
         notice("SSH 连接与认证成功：" + asset.id);
       }));
+      bar.append(action("清理目标残留", () => cleanupTarget(asset.id)));
       if (asset.source === "web") {
         bar.append(action("编辑", () => openAssetModal(asset)));
         bar.append(action("删除", async () => {
@@ -554,7 +568,14 @@ async function findings() {
   byId("cancel-run").hidden = !roles("admin","operator") || !["queued","running"].includes(scan.state);
   const coverage = byId("coverage");
   coverage.replaceChildren(el("p", Object.entries(scan.coverage).map(([key,n]) => (labels[key] || key) + " " + n).join(" · ") || "暂无结果。"));
-  for (const target of scan.targets) coverage.append(listRow(el("span", target.target_id), pill(target.state)));
+  for (const target of scan.targets) {
+    const right = el("div", undefined, "toolbar");
+    right.append(pill(target.state));
+    if (roles("admin", "operator") && !target.target_id.startsWith("demo-") && !isActive(scan.state)) {
+      right.append(action("清理目标残留", () => cleanupTarget(target.target_id)));
+    }
+    coverage.append(listRow(el("span", target.target_id), right));
+  }
   byId("severities").replaceChildren(...severityKeys.map(key => {
     const item = metric(labels[key] + "告警", scan.severities[key] || 0, async () => {
       byId("severity-filter").value = byId("severity-filter").value === key ? "" : key;

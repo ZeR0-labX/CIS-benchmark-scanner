@@ -362,7 +362,47 @@ class ScannerFlow(unittest.TestCase):
             "sudo-pass-456",
         )
 
-        # 4. Delete Web-managed asset
+        # 4. Cleanup endpoint: demo asset rejected, non-operator forbidden, mocked SSH cleanup succeeds & audits
+        from unittest.mock import patch
+        from scanner.targets import SSHCollector, TransportFailure
+
+        self.assertEqual(self.post("/assets/demo-docker/cleanup", {}).status_code, 422)
+        self.assertEqual(
+            self.other.post("/api/v1/assets/web-docker-01/cleanup", json={}, headers=self.other_headers).status_code,
+            403,
+        )
+        with patch.object(SSHCollector, "connect", return_value=object()), patch.object(
+            SSHCollector, "_run_shell_command",
+            return_value=(b"CIS_CLEANUP_OK|REMOVED: /opt/cis-scanner /etc/cis-scanner|FAILED:\n", 0),
+        ):
+            cleaned = self.post("/assets/web-docker-01/cleanup", {})
+            self.assertEqual(cleaned.status_code, 200, cleaned.json)
+            self.assertEqual(cleaned.json, {
+                "ok": True, "removed": ["/opt/cis-scanner", "/etc/cis-scanner"], "already_clean": False,
+            })
+        with self.db.connect() as conn:
+            audit_row = conn.one("SELECT action,details FROM audit_events WHERE action='asset.cleanup' ORDER BY position DESC LIMIT 1")
+        self.assertIsNotNone(audit_row)
+        self.assertIn("web-docker-01", audit_row["details"])
+
+        # Permission denied / ForceCommand detection
+        with patch.object(SSHCollector, "connect", return_value=object()), patch.object(
+            SSHCollector, "_run_shell_command",
+            return_value=(b"CIS_CLEANUP_OK|REMOVED:|FAILED: /opt/cis-scanner\n", 0),
+        ):
+            denied = self.post("/assets/web-docker-01/cleanup", {})
+            self.assertEqual(denied.status_code, 422)
+            self.assertEqual(denied.json["error"], "CLEANUP_PERMISSION_DENIED")
+
+        with patch.object(SSHCollector, "connect", return_value=object()), patch.object(
+            SSHCollector, "_run_shell_command",
+            return_value=(b'{"status":"error","observed":[],"reason":"REQUEST_SIZE_INVALID"}\n', 0),
+        ):
+            blocked = self.post("/assets/web-docker-01/cleanup", {})
+            self.assertEqual(blocked.status_code, 422)
+            self.assertEqual(blocked.json["error"], "CLEANUP_BLOCKED_BY_FORCE_COMMAND")
+
+        # 5. Delete Web-managed asset
         deleted = self.client.delete("/api/v1/assets/web-docker-01", headers=self.headers)
         self.assertEqual(deleted.status_code, 200)
         self.assertNotIn("web-docker-01", inventory(self.config, db=self.db))

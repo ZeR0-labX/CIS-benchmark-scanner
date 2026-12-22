@@ -350,6 +350,34 @@ def test_ssh_connection(asset, directory, secret_key=None):
     return {"ok": True, "privilege_mode": asset.get("privilege_mode", "none")}
 
 
+CLEANUP_PATHS = (
+    "/opt/cis-scanner",
+    "/etc/cis-scanner",
+    "/usr/bin/cis-read-only-collector",
+    "/usr/local/bin/cis-read-only-collector",
+    "/etc/sudoers.d/cis-scanner",
+    "/etc/ssh/sshd_config.d/cis-scan.conf",
+)
+# Fixed, non-interpolated POSIX sh script that removes only known scanner artifacts and
+# reports which paths were removed or could not be removed.
+CLEANUP_SCRIPT = (
+    "removed=''; failed=''; "
+    "for p in /opt/cis-scanner /etc/cis-scanner /usr/bin/cis-read-only-collector "
+    "/usr/local/bin/cis-read-only-collector /etc/sudoers.d/cis-scanner /etc/ssh/sshd_config.d/cis-scan.conf; do "
+    "if [ -e \"$p\" ] || [ -L \"$p\" ]; then "
+    "rm -rf -- \"$p\" 2>/dev/null; "
+    "if [ -e \"$p\" ] || [ -L \"$p\" ]; then failed=\"$failed $p\"; else removed=\"$removed $p\"; fi; "
+    "fi; done; "
+    "printf 'CIS_CLEANUP_OK|REMOVED:%s|FAILED:%s\\n' \"$removed\" \"$failed\""
+)
+
+
+def cleanup_target(asset, directory, secret_key=None):
+    with SSHCollector(asset, directory, secret_key=secret_key) as collector:
+        collector.session = collector.connect(asset)
+        return collector.cleanup()
+
+
 def compatible(asset, manifest, profiles):
     # Check the enrolled platform version and roles against the selected benchmark and
     # profiles.
@@ -559,6 +587,66 @@ class SSHCollector:
                         raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
         except (EOFError, OSError, paramiko.SSHException) as exc:
             raise TransportFailure("PRIVILEGE_ESCALATION_FAILED") from exc
+
+    def _run_shell_command(self, script, timeout=15):
+        import paramiko
+        mode = self.asset.get("privilege_mode", "none")
+        transport = self.session.get_transport()
+        deadline = time.monotonic() + timeout
+        quoted = "'" + script.replace("'", "'\"'\"'") + "'"
+        try:
+            if mode == "su":
+                # Avoid nested single quotes by passing the fixed script via sh -c with double quotes
+                # or base64-encoded command so su -c parses it cleanly.
+                encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+                su_cmd = f"echo {encoded} | base64 -d | sh"
+                return self._run_su_command(transport, su_cmd, None, deadline, lambda: False)
+            with transport.open_session(timeout=5) as channel:
+                channel.settimeout(5)
+                if mode == "sudo":
+                    priv_secret = self._privilege_secret()
+                    if priv_secret:
+                        channel.exec_command(f"sudo -k -S -p '' sh -c {quoted}")
+                        channel.sendall((priv_secret + "\n").encode("utf-8"))
+                    else:
+                        channel.exec_command(f"sudo -n sh -c {quoted}")
+                else:
+                    channel.exec_command(f"sh -c {quoted}")
+                channel.shutdown_write()
+                output = bytearray()
+                while True:
+                    if channel.recv_ready():
+                        output.extend(channel.recv(8192))
+                        if len(output) > MAX_MESSAGE:
+                            raise TransportFailure("COLLECTOR_RESPONSE_LIMIT")
+                    elif channel.exit_status_ready() or channel.closed:
+                        break
+                    elif time.monotonic() >= deadline:
+                        raise TransportFailure("PROBE_TIMEOUT")
+                    else:
+                        self._wait_channel(channel, deadline, lambda: False)
+                status = channel.recv_exit_status() if channel.exit_status_ready() else 1
+                return bytes(output), status
+        except (EOFError, OSError, paramiko.SSHException) as exc:
+            raise TransportFailure("SSH_CHANNEL_INTERRUPTED") from exc
+
+    def cleanup(self):
+        output, _ = self._run_shell_command(CLEANUP_SCRIPT, timeout=15)
+        text = output.decode("utf-8", "ignore")
+        marker = next((line.strip() for line in text.splitlines() if "CIS_CLEANUP_OK|" in line), None)
+        if not marker:
+            if '"status":"error"' in text or "REQUEST_SIZE_INVALID" in text:
+                raise TransportFailure("CLEANUP_BLOCKED_BY_FORCE_COMMAND")
+            if self.asset.get("privilege_mode", "none") != "none":
+                raise TransportFailure("PRIVILEGE_ESCALATION_FAILED")
+            raise TransportFailure("CLEANUP_FAILED")
+        body = marker.split("CIS_CLEANUP_OK|", 1)[1]
+        parts = dict(item.split(":", 1) for item in body.split("|") if ":" in item)
+        removed = [p for p in parts.get("REMOVED", "").split() if p in CLEANUP_PATHS]
+        failed = [p for p in parts.get("FAILED", "").split() if p in CLEANUP_PATHS]
+        if failed:
+            raise TransportFailure("CLEANUP_PERMISSION_DENIED")
+        return {"ok": True, "removed": removed, "already_clean": not removed}
 
     def request(self, probe, canceled):
         # Send one probe over a fixed SSH command, optionally through a separately verified

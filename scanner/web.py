@@ -21,7 +21,7 @@ from .reviews import (
 from .scans import TERMINAL, cancel, create_run, make_plan
 from .settings import settings
 from .targets import (
-    TransportFailure, asset_view, delete_asset, inventory, probe_host_key,
+    TransportFailure, asset_view, cleanup_target, delete_asset, inventory, probe_host_key,
     test_ssh_connection, upsert_asset,
 )
 
@@ -236,6 +236,24 @@ def create_app(config=None):
             return jsonify(test_ssh_connection(target, config["credentials"], secret_key=db.secret))
         except TransportFailure as exc:
             raise ReviewError(str(exc), 422) from exc
+
+    @app.post("/api/v1/assets/<asset_id>/cleanup")
+    @user_required(SCANNER_ROLES)
+    def asset_cleanup(asset_id):
+        if increase_rate(f"cleanup:{g.user}", 60) > 10:
+            raise ReviewError("PROBE_RATE_LIMIT", 429)
+        target = inventory(config, db=db).get(asset_id)
+        if not target:
+            raise ReviewError("ASSET_NOT_FOUND", 404)
+        if target["mode"] != "ssh":
+            raise ReviewError("CLEANUP_UNSUPPORTED_FOR_DEMO")
+        try:
+            result = cleanup_target(target, config["credentials"], secret_key=db.secret)
+        except TransportFailure as exc:
+            raise ReviewError(str(exc), 422) from exc
+        with db.connect(write=True) as conn:
+            db.audit(conn, g.user, "asset.cleanup", {"asset": asset_id, "removed": result["removed"]})
+        return jsonify(result)
 
     @app.get("/api/v1/rule-packs")
     @user_required()
