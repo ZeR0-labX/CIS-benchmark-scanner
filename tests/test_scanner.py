@@ -54,7 +54,7 @@ class ScannerFlow(unittest.TestCase):
     def start(self, key, execute=True):
         selection = {"targets":["demo-docker"],"packs":[{"digest":self.checksum,"profiles":["linux-l1"]}]}
         preflight = self.post("/scans/preflight", selection)
-        self.assertEqual(preflight.json["checks"], 78)
+        self.assertEqual(preflight.json["checks"], 84)
         response = self.post("/scans", selection, {"Idempotency-Key":key})
         self.assertEqual(response.status_code, 202, response.json)
         scan = response.json["scan_id"]
@@ -65,7 +65,7 @@ class ScannerFlow(unittest.TestCase):
             run_task(self.db, self.config, task)
             row = self.client.get("/api/v1/scans/" + scan).json
             self.assertEqual(row["state"], "completed", row)
-            self.assertEqual(row["recorded"], 78)
+            self.assertEqual(row["recorded"], 84)
         return scan
 
     def result(self, scan, verdict):
@@ -73,8 +73,8 @@ class ScannerFlow(unittest.TestCase):
         return rows[0]
 
     def test_packs_and_profiles(self):
-        expected = {"cis-docker-v1.2.0.zip":115, "cis-docker-v1.7.0.zip":117,
-                    "cis-docker-v1.8.0.zip":118, "cis-docker-v1.9.0.zip":117,
+        expected = {"cis-docker-v1.2.0.zip":121, "cis-docker-v1.7.0.zip":123,
+                    "cis-docker-v1.8.0.zip":124, "cis-docker-v1.9.0.zip":123,
                     "cis-kubernetes-v2.0.0.zip":131, "cis-ubuntu-22.04-lts-v3.0.0.zip":306}
         self.assertEqual({p.name for p in self.pack_folder.glob("*.zip")}, expected.keys())
         for name, total in expected.items():
@@ -170,7 +170,7 @@ class ScannerFlow(unittest.TestCase):
         row = self.client.get("/api/v1/scans/" + scan).json
         self.assertEqual(row["state"], "canceled")
         self.assertTrue(row["incomplete"])
-        self.assertEqual(row["coverage"], {"not_executed":78})
+        self.assertEqual(row["coverage"], {"not_executed":84})
 
     def test_validator_rejects_permission_and_secret(self):
         _, doc = document_pack(self.archive)
@@ -246,7 +246,7 @@ class ScannerFlow(unittest.TestCase):
         run_task(self.db, self.config, resumed)
         status = self.client.get("/api/v1/scans/" + scan).json
         self.assertEqual(status["state"], "completed")
-        self.assertEqual(status["recorded"], 78)
+        self.assertEqual(status["recorded"], 84)
 
     def test_database_indexes_and_result_list_projection(self):
         with self.db.connect() as conn:
@@ -324,7 +324,7 @@ class ScannerFlow(unittest.TestCase):
         })
         self.assertEqual(preflight.status_code, 200, preflight.json)
         self.assertEqual(preflight.json["targets"], 1)
-        self.assertEqual(preflight.json["checks"], 78)
+        self.assertEqual(preflight.json["checks"], 84)
 
         # 2. Update label without re-entering password keeps existing encrypted secret
         updated = self.client.patch(
@@ -445,7 +445,7 @@ class ScannerFlow(unittest.TestCase):
         })
         self.assertEqual(compat_pf.status_code, 200)
         self.assertEqual(compat_pf.json["targets"], 1)
-        self.assertEqual(compat_pf.json["checks"], 78)
+        self.assertEqual(compat_pf.json["checks"], 84)
         self.assertTrue(compat_pf.json["matrix"][0]["compatible"])
         self.assertEqual(compat_pf.json["matrix"][0]["warning"], "DOCKER_VERSION_MISMATCH")
 

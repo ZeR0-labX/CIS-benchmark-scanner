@@ -1019,6 +1019,124 @@ def docker_cis_check(params, timeout):
                               "docker ps -a --filter status=exited -q",
                               f"Stopped/exited containers: {len(exited)} (threshold <= 25)")
 
+    if check.startswith("escape."):
+        if check == "escape.unauth_tcp_api":
+            cfg = _read_daemon_json()
+            argv = _dockerd_cmdline()
+            cmd_esc = "ps -ef | grep dockerd && cat /etc/docker/daemon.json && grep ':0947 ' /proc/net/tcp /proc/net/tcp6"
+            hosts = cfg.get("hosts") if isinstance(cfg.get("hosts"), list) else []
+            tcp_hosts = [str(h) for h in hosts if "tcp://" in str(h)] + [a for a in argv if "tcp://" in a]
+            # 0x0947 == 2375
+            listening_2375 = False
+            for tf in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+                if tf.is_file():
+                    for ln in tf.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                        cols = ln.split()
+                        if len(cols) >= 4 and cols[3] == "0A" and cols[1].upper().endswith(":0947"):
+                            listening_2375 = True
+            has_tls = ((cfg.get("tlsverify") is True or _flag_value(argv, "tlsverify") is not None)
+                       and bool(cfg.get("tlscacert") or _flag_value(argv, "tlscacert")))
+            exposed = (bool(tcp_hosts) or listening_2375) and not has_tls
+            ok = not exposed
+            out = f"tcp_hosts={tcp_hosts or 'none'}, listening_2375={listening_2375}, tlsverify={has_tls}"
+            return _docker_result(check, ok, "safe" if ok else "unauth_tcp_2375_exposed", 0 if ok else 1, 1, cmd_esc, out)
+
+        if check == "escape.vulnerable_runc_or_docker":
+            cmd_ver = "docker version --format '{{.Server.Version}}' && (runc --version || docker-runc --version)"
+            info = _docker_info(timeout)
+            docker_ver = str(info.get("ServerVersion") or "")
+            runc_out = ""
+            for rb in ("runc", "docker-runc"):
+                try:
+                    runc_out = read_command(rb, ["--version"], min(timeout, 5))
+                    break
+                except CollectionError:
+                    continue
+            runc_m = re.search(r"runc version\s+v?(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?", runc_out)
+            dock_m = re.match(r"v?(\d+)\.(\d+)(?:\.(\d+))?", docker_ver)
+            cves = []
+            if dock_m:
+                d_tup = (int(dock_m.group(1)), int(dock_m.group(2)), int(dock_m.group(3) or 0))
+                if d_tup < (18, 9, 2):
+                    cves.append("CVE-2019-5736")
+            if runc_m:
+                r_maj, r_min, r_pat = int(runc_m.group(1)), int(runc_m.group(2)), int(runc_m.group(3))
+                r_rc = int(runc_m.group(4)) if runc_m.group(4) else 999
+                if (r_maj, r_min, r_pat, r_rc) < (1, 0, 0, 7) and "CVE-2019-5736" not in cves:
+                    cves.append("CVE-2019-5736")
+                if (r_maj, r_min, r_pat) < (1, 1, 12):
+                    cves.append("CVE-2024-21626")
+            elif dock_m:
+                d_tup = (int(dock_m.group(1)), int(dock_m.group(2)), int(dock_m.group(3) or 0))
+                if d_tup < (25, 0, 2):
+                    cves.append("CVE-2024-21626")
+            ok = not cves
+            runc_line = runc_out.splitlines()[0].strip() if runc_out.strip() else "(runc binary not found)"
+            out = f"Docker ServerVersion: {docker_ver or 'unknown'}\n{runc_line}\nMatched escape CVEs: {', '.join(cves) if cves else 'none'}"
+            return _docker_result(check, ok, "no_known_escape_cve" if ok else "cve:" + ",".join(cves), len(cves), 1, cmd_ver, out)
+
+        cmd_ct = "docker ps -q | xargs -r docker inspect"
+        containers = _running_containers(timeout)
+        if not containers:
+            return _docker_na(check, cmd_ct, "(No running containers found)")
+        danger_caps = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "DAC_READ_SEARCH", "DAC_OVERRIDE", "SYS_RAWIO", "BPF", "PERFMON"}
+        sock_markers = ("docker.sock", "containerd.sock", "dockershim.sock", "crio.sock")
+        rw_sensitive = {"/", "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/var/spool/cron", "/sys/fs/cgroup", "/var/lib/docker", "/var/lib/containerd"}
+        bad, lines = [], []
+        for c in containers:
+            name = str(c.get("Name") or c.get("Id", "")[:12]).lstrip("/")
+            hc = c.get("HostConfig") or {}
+            cfg = c.get("Config") or {}
+            mounts = c.get("Mounts") or []
+            sec = [str(s) for s in (hc.get("SecurityOpt") or [])]
+            compliant = True
+            note = "ok"
+            if check == "escape.dangerous_capabilities":
+                priv = hc.get("Privileged") is True
+                caps = [str(x).upper().replace("CAP_", "") for x in (hc.get("CapAdd") or [])]
+                hits = [x for x in caps if x in danger_caps]
+                compliant = not priv and not hits
+                note = f"Privileged={priv}, DangerousCapAdd={hits or []}"
+            elif check == "escape.socket_or_runtime_mount":
+                srcs = [str(m.get("Source") or "") for m in mounts]
+                hits = [s for s in srcs if any(mk in s for mk in sock_markers) or s.rstrip("/") in {"/var/lib/docker", "/var/lib/containerd"}]
+                compliant = not hits
+                note = f"RuntimeMounts={hits or []}"
+            elif check == "escape.writable_proc_sys_or_cgroup":
+                hits = []
+                for m in mounts:
+                    src = str(m.get("Source") or "").rstrip("/") or "/"
+                    rw = m.get("RW", True) is True
+                    if rw and (src in rw_sensitive or src.startswith(("/etc/cron", "/root/.ssh", "/sys/fs/cgroup"))):
+                        hits.append(f"{src}(rw)")
+                compliant = not hits
+                note = f"WritableSensitiveMounts={hits or []}"
+            elif check == "escape.host_pid_or_ns_combo":
+                issues = []
+                if str(hc.get("PidMode") or "") == "host":
+                    issues.append("pid=host")
+                if str(hc.get("IpcMode") or "") == "host":
+                    issues.append("ipc=host")
+                if str(hc.get("UsernsMode") or "") == "host":
+                    issues.append("userns=host")
+                if str(hc.get("NetworkMode") or "") == "host":
+                    issues.append("net=host")
+                if any("seccomp:unconfined" in s or "seccomp=unconfined" in s for s in sec):
+                    issues.append("seccomp=unconfined")
+                user = str(cfg.get("User") or "").strip()
+                is_root = not user or user in {"0", "root"} or user.startswith(("0:", "root:"))
+                # Host PID/IPC/UserNS alone, or net=host combined with root/unconfined seccomp
+                compliant = not ({"pid=host", "ipc=host", "userns=host"} & set(issues) or ("net=host" in issues and (is_root or "seccomp=unconfined" in issues)))
+                note = f"HostNS={issues or 'isolated'}, User={user or 'root'}"
+            else:
+                raise CollectionError("CHECK_NOT_ALLOWED")
+            if not compliant:
+                bad.append(name)
+            lines.append(f"[{'PASS' if compliant else 'FAIL'}] {name}: {note}")
+        ok = not bad
+        return _docker_result(check, ok, "no_escape_risk" if ok else "risk:" + ",".join(bad[:6]), len(bad), len(containers),
+                              cmd_ct, "\n".join(lines[:20]))
+
     if check.startswith("swarm."):
         info = _docker_info(timeout)
         swarm = info.get("Swarm") or {}
