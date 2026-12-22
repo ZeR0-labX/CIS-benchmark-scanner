@@ -93,6 +93,11 @@ class ScannerFlow(unittest.TestCase):
         from scanner.scans import scope_key
         no_swarm_asset = {"id": "host-1803", "host_id": "host-1803", "products": {"docker": {"version": "18.03.1", "roles": ["linux"]}}}
         self.assertIn("host-1803", scope_key(no_swarm_asset, v12["rules"]["7.1"], "docker"))
+        # Verify rule pack deletion (active blocked -> disable -> delete)
+        v12_digest = import_pack(self.db, "system", (self.pack_folder / "cis-docker-v1.2.0.zip").read_bytes(), self.config, trusted=True)["digest"]
+        self.assertEqual(self.client.delete("/api/v1/rule-packs/" + self.checksum, headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.delete("/api/v1/rule-packs/" + v12_digest, headers=self.headers).status_code, 200)
+        self.assertNotIn(v12_digest, [p["digest"] for p in self.client.get("/api/v1/rule-packs").json])
 
     def test_automatic_review_batch_and_inheritance(self):
         first = self.start("first")

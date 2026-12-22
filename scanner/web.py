@@ -317,6 +317,30 @@ def create_app(config=None):
     def disable(checksum):
         return set_pack_state(checksum, "disabled")
 
+    @app.delete("/api/v1/rule-packs/<checksum>")
+    @user_required(MAINTAINER)
+    def delete_pack(checksum):
+        force = request.args.get("force") in {"1", "true", "yes"}
+        with db.connect(write=True) as conn:
+            row = conn.one("SELECT pack_id,state FROM packs WHERE digest=?", (checksum,))
+            if not row:
+                raise ReviewError("PACK_NOT_FOUND", 404)
+            if row["state"] == "active":
+                raise ReviewError("PACK_ACTIVE_DELETE_FORBIDDEN", 409)
+            in_results = conn.one("SELECT 1 AS hit FROM results WHERE pack_digest=? LIMIT 1", (checksum,))
+            in_mappings = conn.one("SELECT 1 AS hit FROM mappings WHERE src_pack=? OR dst_pack=? LIMIT 1", (checksum, checksum))
+            if (in_results or in_mappings) and not force:
+                raise ReviewError("PACK_IN_USE", 409)
+            if in_results:
+                conn.execute("DELETE FROM review_events WHERE result_id IN (SELECT id FROM results WHERE pack_digest=?)", (checksum,))
+                conn.execute("DELETE FROM results WHERE pack_digest=?", (checksum,))
+            if in_mappings:
+                conn.execute("DELETE FROM mappings WHERE src_pack=? OR dst_pack=?", (checksum, checksum))
+            conn.execute("DELETE FROM packs WHERE digest=?", (checksum,))
+            db.audit(conn, g.user, "pack.delete", {"digest": checksum, "pack_id": row["pack_id"], "force": force})
+        cached_pack_content.cache_clear()
+        return jsonify(deleted=checksum)
+
     @app.get("/api/v1/mappings")
     @user_required()
     def mappings():

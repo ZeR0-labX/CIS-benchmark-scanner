@@ -39,6 +39,8 @@ const errors = {
   CLEANUP_PERMISSION_DENIED:"权限不足，部分扫描文件未能删除；请配置 root 登录或 sudo/su root 提权后重试",
   CLEANUP_FAILED:"目标机清理失败，请检查 SSH 权限或目标机环境",
   CLEANUP_UNSUPPORTED_FOR_DEMO:"模拟资产无需清理",
+  PACK_ACTIVE_DELETE_FORBIDDEN:"请先停用该规则包后再删除",
+  PACK_IN_USE:"该规则包已被历史扫描结果或映射引用，无法直接删除",
 };
 
 function el(tag, text, className) {
@@ -443,11 +445,39 @@ async function packPage() {
       pack.counts.pending_adapter + " 项未适配", pack.counts.manual + " 项人工核验"].join(" · ")));
     const profiles = el("p", pack.profiles.map(p => p.id + " " + p.expanded_count).join(" · "));
     card.append(profiles, el("code", pack.digest));
+    const actions = el("div", undefined, "toolbar");
     if (roles("admin","approver")) {
       const verb = pack.state === "active" ? "disable" : "publish";
-      card.append(action(verb === "publish" ? "审批并启用" : "停用",
+      actions.append(action(verb === "publish" ? "审批并启用" : "停用",
         async () => { await post("/rule-packs/" + pack.digest + "/" + verb); await packPage(); }));
     }
+    if (roles("admin","maintainer")) {
+      const delBtn = action("删除", async () => {
+        if (pack.state === "active") {
+          notice("请先停用该规则包后再删除。", true);
+          return;
+        }
+        if (!window.confirm("确定要删除规则包「" + pack.title + " " + pack.version + "」吗？")) return;
+        try {
+          await api("/rule-packs/" + pack.digest, {method: "DELETE"});
+          notice("规则包已删除。");
+          await packPage();
+        } catch (err) {
+          if (err && err.message === "PACK_IN_USE") {
+            if (window.confirm("该规则包已被历史扫描结果或映射引用，是否连同关联的历史结果一并强制删除？")) {
+              await api("/rule-packs/" + pack.digest + "?force=1", {method: "DELETE"});
+              notice("规则包及关联记录已强制删除。");
+              await packPage();
+            }
+          } else {
+            throw err;
+          }
+        }
+      }, "ghost");
+      if (pack.state === "active") delBtn.disabled = true;
+      actions.append(delBtn);
+    }
+    if (actions.children.length) card.append(actions);
     list.append(card);
   }
   if (!packs.length) list.append(el("p", "尚无可选规则包。", "empty"));
@@ -684,11 +714,11 @@ async function detail(id) {
         const copy = {...item};
         delete copy.command;
         delete copy.output;
-        return copy;
-      })
+        return Object.keys(copy).length ? copy : null;
+      }).filter(item => item !== null)
     : r.evidence;
   details.push(
-    el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:cleanEvidence}, null, 2)),
+    el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:cleanEvidence && cleanEvidence.length !== 0 ? cleanEvidence : null}, null, 2)),
     el("h2", "整改建议"), el("p", data.rule.remediation.recommendation_zh),
   );
   if (data.rule.remediation.source_excerpt) details.push(el("p", data.rule.remediation.source_excerpt));
