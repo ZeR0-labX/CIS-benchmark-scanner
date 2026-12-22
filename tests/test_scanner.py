@@ -73,12 +73,22 @@ class ScannerFlow(unittest.TestCase):
         return rows[0]
 
     def test_packs_and_profiles(self):
-        expected = {"cis-docker-v1.8.0.zip":118, "cis-docker-v1.9.0.zip":117,
+        expected = {"cis-docker-v1.2.0.zip":115, "cis-docker-v1.7.0.zip":117,
+                    "cis-docker-v1.8.0.zip":118, "cis-docker-v1.9.0.zip":117,
                     "cis-kubernetes-v2.0.0.zip":131, "cis-ubuntu-22.04-lts-v3.0.0.zip":306}
         self.assertEqual({p.name for p in self.pack_folder.glob("*.zip")}, expected.keys())
         for name, total in expected.items():
             _, content = document_pack((self.pack_folder / name).read_bytes())
             self.assertEqual(len(content["rules"]), total)
+        # Verify dynamic Docker minimum version check for v1.2.0 (min 18.09)
+        from scanner.targets import compatibility_check
+        _, v12 = document_pack((self.pack_folder / "cis-docker-v1.2.0.zip").read_bytes())
+        profiles_v12 = [v12["profiles"]["linux-l1"]]
+        asset_1809 = {"products": {"docker": {"version": "18.09.7", "roles": ["linux"]}}}
+        asset_1803 = {"products": {"docker": {"version": "18.03.1", "roles": ["linux"]}}}
+        self.assertEqual(compatibility_check(asset_1809, v12["manifest"], profiles_v12, mode="strict"), (None, None))
+        self.assertEqual(compatibility_check(asset_1803, v12["manifest"], profiles_v12, mode="strict"), ("DOCKER_VERSION_MISMATCH", None))
+        self.assertEqual(compatibility_check(asset_1803, v12["manifest"], profiles_v12, mode="compatible"), (None, "DOCKER_VERSION_MISMATCH"))
 
     def test_automatic_review_batch_and_inheritance(self):
         first = self.start("first")

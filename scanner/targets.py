@@ -399,8 +399,12 @@ def compatibility_check(asset, manifest, profiles, mode="strict"):
     mismatch = None
     if product == "kubernetes" and minor not in criteria.get("minor_versions", []):
         mismatch = "KUBERNETES_VERSION_MISMATCH"
-    elif product == "docker" and (not version or tuple(map(int, version.groups())) < (26, 1)):
-        mismatch = "DOCKER_VERSION_MISMATCH"
+    elif product == "docker":
+        min_doc = str(criteria.get("engine_version_minimum_document", "26.1"))
+        min_match = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.\d+.*)?", min_doc)
+        min_tuple = tuple(map(int, min_match.groups())) if min_match else (26, 1)
+        if not version or tuple(map(int, version.groups())) < min_tuple:
+            mismatch = "DOCKER_VERSION_MISMATCH"
     elif product == "ubuntu" and (minor != "22.04" or asset.get("architecture") != "x86_64"):
         mismatch = "UBUNTU_VERSION_OR_ARCH_MISMATCH"
     if mismatch:
