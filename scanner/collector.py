@@ -40,7 +40,7 @@ PACKAGES = {
     "ldap-utils", "ufw", "sudo", "sudo-ldap", "systemd-journal-remote", "rsyslog",
     "auditd", "audispd-plugins", "aide", "aide-common", "cron",
 }
-TRUSTED_BIN = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+TRUSTED_BIN = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin")
 
 
 class CollectionError(Exception):
@@ -210,9 +210,48 @@ def stat_rows(params, config, optional):
     return outcome("ok", rows)
 
 
-def audit_rows(params, config, timeout):
-    # Read the loaded audit rules and match exact registered paths rather than path prefixes.
+def _parse_audit_lines(raw_lines):
     import shlex
+    watched = set()
+    for line in raw_lines:
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            continue
+        if tokens[:1] == ["-w"] and len(tokens) >= 2:
+            watched.add(tokens[1])
+        elif tokens[:1] == ["-a"] and len(tokens) >= 2 and "always" in tokens[1].split(","):
+            watched.update(token.split("=", 1)[1] for token in tokens[2:]
+                           if token.startswith(("path=", "dir=")))
+    return watched
+
+
+def _read_audit_rule_files():
+    lines = []
+    sources = []
+    files = [Path("/etc/audit/audit.rules")]
+    rules_dir = Path("/etc/audit/rules.d")
+    if rules_dir.is_dir():
+        files.extend(sorted(rules_dir.glob("*.rules")))
+    for fp in files:
+        if not fp.is_file():
+            continue
+        try:
+            content = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        sources.append(str(fp))
+        for ln in content.splitlines():
+            s = ln.strip()
+            if s and not s.startswith("#"):
+                lines.append(s)
+    return lines, sources
+
+
+def audit_rows(params, config, timeout):
+    # Read live auditctl rules first; if auditctl is missing or unavailable, fall back to
+    # persistent /etc/audit/audit.rules and /etc/audit/rules.d/*.rules so missing auditd
+    # evaluates as non-compliant instead of collection_error.
     paths = policy_path(config, params["path_source"])
     if not paths:
         examples = params.get("path_source", {}).get("examples") or [params.get("path_source", {}).get("key", "unknown")]
@@ -230,28 +269,31 @@ def audit_rows(params, config, timeout):
                 "output": f"Target path does not exist on host: {path}",
             }])
         actual_paths.append(config.get("path_aliases", {}).get(path, path))
-    output = read_command("auditctl", ["-l"], timeout)
-    watched = set()
-    raw_lines = [line.strip() for line in output.splitlines() if line.strip() and line.strip() != "No rules"]
-    for line in raw_lines:
-        tokens = shlex.split(line)
-        if tokens[:1] == ["-w"] and len(tokens) >= 2:
-            watched.add(tokens[1])
-        elif tokens[:1] == ["-a"] and len(tokens) >= 2 and "always" in tokens[1].split(","):
-            watched.update(token.split("=", 1)[1] for token in tokens[2:]
-                           if token.startswith(("path=", "dir=")))
-        elif not tokens or tokens[0] not in {"-a", "-A", "-w", "-D", "-b", "-e", "-f"}:
-            raise CollectionError("AUDIT_OUTPUT_UNRECOGNIZED")
+
+    fallback_note = ""
+    cmd_prefix = "auditctl -l"
+    try:
+        output = read_command("auditctl", ["-l"], timeout)
+        raw_lines = [line.strip() for line in output.splitlines() if line.strip() and line.strip() != "No rules"]
+    except CollectionError as exc:
+        raw_lines, sources = _read_audit_rule_files()
+        cmd_prefix = "auditctl -l || cat /etc/audit/audit.rules /etc/audit/rules.d/*.rules"
+        if sources:
+            fallback_note = f"[fallback: {exc.output}; checked {', '.join(sources)}]\n"
+        else:
+            fallback_note = f"[fallback: {exc.output}; /etc/audit/audit.rules and /etc/audit/rules.d/*.rules not found — auditd not installed]\n"
+
+    watched = _parse_audit_lines(raw_lines)
     rows = []
     for i, path in enumerate(actual_paths):
         matched = path in watched or paths[i] in watched
         hits = [ln for ln in raw_lines if path in ln or paths[i] in ln]
-        out_text = "\n".join(hits[:10]) if hits else f"(No matching audit rule for {path}; total loaded auditctl rules: {len(raw_lines)})"
+        body = "\n".join(hits[:10]) if hits else f"(No matching audit rule for {path}; total rules checked: {len(raw_lines)})"
         rows.append({
             "object_key": i,
             "matching_loaded_rule": matched,
-            "command": f"auditctl -l | grep -F {path}",
-            "output": out_text,
+            "command": f"{cmd_prefix} | grep -F {path}",
+            "output": fallback_note + body,
         })
     return outcome("ok", rows)
 
@@ -472,21 +514,87 @@ def _dockerd_cmdline():
     return []
 
 
+def _docker_unix_socket():
+    for candidate in ("/run/docker.sock", "/var/run/docker.sock"):
+        if os.path.exists(candidate):
+            return candidate
+    for arg in _dockerd_cmdline():
+        if arg.startswith("unix://"):
+            path = arg[len("unix://"):]
+            if os.path.exists(path):
+                return path
+    return None
+
+
+def _docker_api_get(path, timeout):
+    import http.client
+    import socket
+    sock_path = _docker_unix_socket()
+    if not sock_path:
+        raise CollectionError("PROBE_READ_FAILED", f"curl --unix-socket /var/run/docker.sock http://localhost{path}",
+                              "Docker unix socket not found")
+
+    class _UnixHTTP(http.client.HTTPConnection):
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(max(1.0, min(timeout, 15.0)))
+            s.connect(sock_path)
+            self.sock = s
+
+    conn = _UnixHTTP("localhost", timeout=max(1.0, min(timeout, 15.0)))
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read(MAX_COMMAND_OUTPUT)
+        if resp.status != 200:
+            raise CollectionError("PROBE_READ_FAILED", f"curl --unix-socket {sock_path} http://localhost{path}",
+                                  f"HTTP {resp.status}: {body.decode('utf-8', 'ignore')[:400]}")
+        return json.loads(body.decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        if isinstance(exc, CollectionError):
+            raise
+        raise CollectionError("PROBE_READ_FAILED", f"curl --unix-socket {sock_path} http://localhost{path}", str(exc))
+    finally:
+        conn.close()
+
+
 def _docker_info(timeout):
-    raw = read_command("docker", ["info", "--format", "{{json .}}"], timeout)
-    data = json.loads(raw)
+    try:
+        raw = read_command("docker", ["info", "--format", "{{json .}}"], timeout)
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (CollectionError, ValueError):
+        pass
+    data = _docker_api_get("/info", timeout)
     if not isinstance(data, dict):
         raise CollectionError("DOCKER_INFO_INVALID")
     return data
 
 
 def _running_containers(timeout):
-    ids = [line.strip() for line in read_command("docker", ["ps", "-q"], timeout).splitlines() if line.strip()]
-    if not ids:
+    try:
+        ids = [line.strip() for line in read_command("docker", ["ps", "-q"], timeout).splitlines() if line.strip()]
+        if not ids:
+            return []
+        raw = read_command("docker", ["inspect", *ids[:100]], timeout)
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+    except (CollectionError, ValueError):
+        pass
+    listed = _docker_api_get("/containers/json", timeout)
+    if not isinstance(listed, list) or not listed:
         return []
-    raw = read_command("docker", ["inspect", *ids[:100]], timeout)
-    data = json.loads(raw)
-    return data if isinstance(data, list) else []
+    result = []
+    for item in listed[:50]:
+        cid = item.get("Id")
+        if not cid:
+            continue
+        detail = _docker_api_get(f"/containers/{cid}/json", timeout)
+        if isinstance(detail, dict):
+            result.append(detail)
+    return result
 
 
 def _flag_value(argv, name):
@@ -598,6 +706,10 @@ def docker_cis_check(params, timeout):
             drv = str(info.get("Driver") or "unknown")
             ok = drv.lower() != "aufs"
             return _docker_result(check, ok, f"driver:{drv}", 0 if ok else 1, 1, "docker info --format '{{.Driver}}'", f"Storage Driver: {drv}")
+        if check == "daemon.not_devicemapper":
+            drv = str(info.get("Driver") or "unknown")
+            ok = drv.lower() != "devicemapper"
+            return _docker_result(check, ok, f"driver:{drv}", 0 if ok else 1, 1, "docker info --format '{{.Driver}}'", f"Storage Driver: {drv}")
         if check == "daemon.userns_remap":
             ok = "userns" in sec_opts.lower() or bool(cfg.get("userns-remap"))
             return _docker_result(check, ok, "userns_enabled" if ok else "userns_disabled", 0 if ok else 1, 1,
@@ -629,6 +741,112 @@ def docker_cis_check(params, timeout):
             return _docker_result(check, ok, "disabled" if ok else "experimental_enabled", 0 if ok else 1, 1,
                                   "docker info --format '{{.ExperimentalBuild}}'", f"ExperimentalBuild: {info.get('ExperimentalBuild')}")
         raise CollectionError("CHECK_NOT_ALLOWED")
+
+    if check.startswith("files."):
+        cfg = _read_daemon_json()
+        argv = _dockerd_cmdline()
+        if check in {"files.certs_d_owner", "files.certs_d_mode"}:
+            base = Path("/etc/docker/certs.d")
+            if not base.is_dir():
+                return _docker_na(check, "find /etc/docker/certs.d -type f -exec stat -c '%a|%u|%g|%n' {} +",
+                                  "/etc/docker/certs.d directory does not exist")
+            targets = [p for p in base.rglob("*") if p.is_file()]
+            if not targets:
+                return _docker_na(check, "find /etc/docker/certs.d -type f -exec stat -c '%a|%u|%g|%n' {} +",
+                                  "/etc/docker/certs.d contains no certificate files")
+            want_mode = 0o444 if check == "files.certs_d_mode" else None
+            bad, lines = [], []
+            for fp in targets[:100]:
+                st = fp.stat()
+                m = stat.S_IMODE(st.st_mode)
+                ok_one = (m & ~want_mode == 0) if want_mode is not None else (st.st_uid == 0 and st.st_gid == 0)
+                if not ok_one:
+                    bad.append(str(fp))
+                lines.append(f"[{'PASS' if ok_one else 'FAIL'}] {fp}: mode={m:04o} uid={st.st_uid} gid={st.st_gid}")
+            ok = not bad
+            return _docker_result(check, ok, "all_compliant" if ok else f"failed:{len(bad)}", len(bad), len(targets),
+                                  "find /etc/docker/certs.d -type f -exec stat -c '%a|%u|%g|%n' {} +", "\n".join(lines[:20]))
+        tls_map = {
+            "files.tlscacert_owner": ("tlscacert", None),
+            "files.tlscacert_mode": ("tlscacert", 0o444),
+            "files.tlscert_owner": ("tlscert", None),
+            "files.tlscert_mode": ("tlscert", 0o444),
+            "files.tlskey_owner": ("tlskey", None),
+            "files.tlskey_mode": ("tlskey", 0o400),
+        }
+        if check in tls_map:
+            flag_name, want_mode = tls_map[check]
+            fpath = _flag_value(argv, flag_name) or cfg.get(flag_name)
+            if not fpath:
+                return _docker_na(check, f"ps -ef | grep dockerd && cat /etc/docker/daemon.json (check --{flag_name})",
+                                  f"--{flag_name} is not configured on dockerd")
+            fp = Path(str(fpath))
+            if not fp.is_file():
+                return _docker_na(check, f"stat -c '%a|%u|%g|%n' -- {fp}", f"Configured {flag_name} file not found: {fp}")
+            st = fp.stat()
+            m = stat.S_IMODE(st.st_mode)
+            ok = (m & ~want_mode == 0) if want_mode is not None else (st.st_uid == 0 and st.st_gid == 0)
+            return _docker_result(check, ok, f"mode:{m:04o}" if want_mode is not None else f"uid:{st.st_uid},gid:{st.st_gid}",
+                                  0 if ok else 1, 1, f"stat -c '%a|%u|%g|%n' -- {fp}",
+                                  f"{fp}: mode={m:04o} uid={st.st_uid} gid={st.st_gid}")
+        raise CollectionError("CHECK_NOT_ALLOWED")
+
+    if check in {"image.no_standalone_update", "image.copy_not_add"}:
+        cmd_img = "docker images -q | xargs -r -n1 docker history --no-trunc"
+        try:
+            img_ids = list(dict.fromkeys(x.strip() for x in read_command("docker", ["images", "-q"], timeout).splitlines() if x.strip()))
+        except CollectionError:
+            img_ids = [str(x.get("Id", "")) for x in _docker_api_get("/images/json", timeout) if isinstance(x, dict) and x.get("Id")]
+        if not img_ids:
+            return _docker_na(check, cmd_img, "(No local Docker images found)")
+        bad, lines = [], []
+        for iid in img_ids[:30]:
+            try:
+                hist_raw = read_command("docker", ["history", "--no-trunc", "--format", "{{.CreatedBy}}", iid], min(timeout, 8))
+                created_by = [ln.strip() for ln in hist_raw.splitlines() if ln.strip()]
+            except CollectionError:
+                h_api = _docker_api_get(f"/images/{iid}/history", min(timeout, 8))
+                created_by = [str(x.get("CreatedBy") or "") for x in h_api if isinstance(x, dict)]
+            hit = None
+            for step in created_by:
+                if check == "image.copy_not_add" and re.search(r"\bADD\s+(?!file:)", step):
+                    hit = step[:100]
+                    break
+                if check == "image.no_standalone_update" and re.search(r"\b(apt-get|apt|yum|dnf|apk)\s+update\b", step) and not re.search(r"\b(install|add|upgrade)\b", step):
+                    hit = step[:100]
+                    break
+            short_id = iid.replace("sha256:", "")[:12]
+            if hit:
+                bad.append(short_id)
+                lines.append(f"[FAIL] {short_id}: {hit}")
+            else:
+                lines.append(f"[PASS] {short_id}: ok")
+        ok = not bad
+        return _docker_result(check, ok, "all_compliant" if ok else "failed:" + ",".join(bad[:6]), len(bad), len(img_ids[:30]),
+                              cmd_img, "\n".join(lines[:15]))
+
+    if check == "container.no_sshd":
+        cmd_top = "docker ps -q | xargs -r -n1 docker top"
+        containers = _running_containers(timeout)
+        if not containers:
+            return _docker_na(check, cmd_top, "(No running containers found)")
+        bad, lines = [], []
+        for c in containers[:30]:
+            cid = str(c.get("Id") or "")
+            name = str(c.get("Name") or cid[:12]).lstrip("/")
+            try:
+                top_out = read_command("docker", ["top", cid], min(timeout, 6))
+                has_sshd = bool(re.search(r"\bsshd\b", top_out))
+            except CollectionError:
+                top_api = _docker_api_get(f"/containers/{cid}/top", min(timeout, 6))
+                procs = " ".join(" ".join(p) for p in (top_api.get("Processes") or []) if isinstance(p, list))
+                has_sshd = bool(re.search(r"\bsshd\b", procs))
+            if has_sshd:
+                bad.append(name)
+            lines.append(f"[{'FAIL' if has_sshd else 'PASS'}] {name}: {'sshd running' if has_sshd else 'no sshd'}")
+        ok = not bad
+        return _docker_result(check, ok, "no_sshd" if ok else "sshd_in:" + ",".join(bad[:6]), len(bad), len(containers[:30]),
+                              cmd_top, "\n".join(lines[:20]))
 
     if check.startswith("container.") or check in {"image.container_non_root", "image.healthcheck"}:
         cmd_ct = "docker ps -q | xargs -r docker inspect"
@@ -764,6 +982,10 @@ def docker_cis_check(params, timeout):
                 srcs = [str(m.get("Source") or "") for m in mounts]
                 compliant = not any(s.endswith("docker.sock") for s in srcs)
                 val_desc = f"Mounts={srcs[:6]}"
+            elif check == "container.default_ulimit":
+                ul = hc.get("Ulimits")
+                compliant = not bool(ul)
+                val_desc = f"Ulimits={ul or '(default)'}"
             else:
                 raise CollectionError("CHECK_NOT_ALLOWED")
             if not compliant:
@@ -774,8 +996,12 @@ def docker_cis_check(params, timeout):
         return _docker_result(check, ok, detail, len(bad), len(containers), cmd_ct, "\n".join(observed_lines[:20]))
 
     if check == "ops.image_sprawl":
-        all_imgs = {x.strip() for x in read_command("docker", ["images", "-q"], timeout).splitlines() if x.strip()}
-        used_imgs = {x.strip() for x in read_command("docker", ["ps", "-a", "--format", "{{.Image}}"], timeout).splitlines() if x.strip()}
+        try:
+            all_imgs = {x.strip() for x in read_command("docker", ["images", "-q"], timeout).splitlines() if x.strip()}
+            used_imgs = {x.strip() for x in read_command("docker", ["ps", "-a", "--format", "{{.Image}}"], timeout).splitlines() if x.strip()}
+        except CollectionError:
+            all_imgs = {str(x.get("Id", "")) for x in _docker_api_get("/images/json", timeout) if isinstance(x, dict)}
+            used_imgs = {str(x.get("ImageID", "")) for x in _docker_api_get("/containers/json?all=1", timeout) if isinstance(x, dict)}
         unused = max(0, len(all_imgs) - len(used_imgs))
         ok = unused <= 10
         return _docker_result(check, ok, f"total:{len(all_imgs)},unused:{unused}", unused, len(all_imgs) or 1,
@@ -783,7 +1009,11 @@ def docker_cis_check(params, timeout):
                               f"Total images: {len(all_imgs)}, In-use images: {len(used_imgs)}, Unused: {unused} (threshold <= 10)")
 
     if check == "ops.container_sprawl":
-        exited = [x.strip() for x in read_command("docker", ["ps", "-a", "--filter", "status=exited", "-q"], timeout).splitlines() if x.strip()]
+        try:
+            exited = [x.strip() for x in read_command("docker", ["ps", "-a", "--filter", "status=exited", "-q"], timeout).splitlines() if x.strip()]
+        except CollectionError:
+            exited = [x for x in _docker_api_get("/containers/json?all=1", timeout)
+                      if isinstance(x, dict) and str(x.get("State", "")).lower() == "exited"]
         ok = len(exited) <= 25
         return _docker_result(check, ok, f"stopped:{len(exited)}", len(exited), len(exited) or 1,
                               "docker ps -a --filter status=exited -q",
