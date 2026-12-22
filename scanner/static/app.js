@@ -719,9 +719,12 @@ async function detail(id) {
     : r.evidence;
   details.push(
     el("h2", "证据与判定"), el("pre", JSON.stringify({判定:labels[r.verdict], 原因:r.reason, 证据:cleanEvidence && cleanEvidence.length !== 0 ? cleanEvidence : null}, null, 2)),
-    el("h2", "整改建议"), el("p", data.rule.remediation.recommendation_zh),
+    el("h2", "修复方案（CIS Remediation）"), el("p", data.rule.remediation.recommendation_zh),
   );
-  if (data.rule.remediation.source_excerpt) details.push(el("p", data.rule.remediation.source_excerpt));
+  if (data.rule.remediation.source_excerpt) {
+    const remPre = el("pre", data.rule.remediation.source_excerpt, "remediation-text");
+    details.push(remPre);
+  }
   if (data.history.length) {
     const history = el("details");
     history.append(el("summary", "复核记录"));
